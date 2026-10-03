@@ -46,6 +46,8 @@ window.__ModuleLoader__.load({
     /** `plugins.row.config` key: `<package name>#<row id>`. */
     const ROW_KEY = '@local/dsh-auto-image#dsh-auto-image'
     const CSS_TAG_ID = '@local/dsh-auto-image/client.css'
+    /** Wire name of the tool both of this half's result seats are keyed by. */
+    const TOOL_NAME = 'generate_image'
 
     const css = [
       '.dai-field{display:flex;flex-direction:column;gap:8px;padding:16px 0}',
@@ -76,6 +78,7 @@ window.__ModuleLoader__.load({
       '.dai-genLinks{display:flex;align-items:center;gap:8px;flex-wrap:wrap}',
       '.dai-link{height:28px;padding:0 10px;border:.5px solid var(--dsw-alias-border-l2);border-radius:8px;background:transparent;color:var(--dsw-alias-brand-primary);font:inherit;font-size:12px;line-height:18px;cursor:pointer}',
       '.dai-link:hover{border-color:var(--dsw-alias-brand-primary)}',
+      '.dai-tail{display:flex;flex-direction:column;gap:8px;margin-top:12px}',
       '.dai-section{display:flex;flex-direction:column;gap:4px;width:100%;max-width:640px;padding:4px 0 24px}',
     ].join('')
 
@@ -117,6 +120,7 @@ window.__ModuleLoader__.load({
       'image.empty': '这次调用没有返回图片。',
       'image.open': '打开文件',
       'image.openFailed': '无法打开：{message}',
+      'image.tailTitle': '本轮生成的图片',
       'section.title': '自动生图',
       'section.description': '选择对话里生成图片时使用的模型。',
     }
@@ -148,6 +152,7 @@ window.__ModuleLoader__.load({
       'image.empty': 'This call returned no image.',
       'image.open': 'Open file',
       'image.openFailed': 'Could not open: {message}',
+      'image.tailTitle': 'Generated in this turn',
       'section.title': 'Auto image',
       'section.description': 'Choose the model used to draw pictures in the conversation.',
     }
@@ -821,6 +826,165 @@ window.__ModuleLoader__.load({
     }
 
     /**
+     * Collect this turn's finished `generate_image` results, in call order.
+     *
+     * A completed Turn folds its Tool rows into the 「已完成」 disclosure
+     * (`TURN_PROCESS_INDEPENDENT_KINDS` excludes `tool-call`, so such a row is a
+     * process member and hides while the group is shut). The Turn-level
+     * `conversation.chat.turnTail` seat is NOT a process member, so a card placed
+     * there stays visible — that is the whole reason this second seat exists.
+     *
+     * The Turn's own nodes are read straight out of the Chat snapshot, exactly as
+     * the shipped turn-tail view and the shipped AgentTeams turn card do, because
+     * this seat is not handed the Tool row's `loadImage`/`block` owner props.
+     *
+     * A `tool-call` Chat node carries `data.root`, the *projected* Tool block
+     * (`{...root, subCalls}`): `root.kind === 'tool-result'` once the call
+     * settled, and a `{phase:'start'}` object while it is still running.
+     *
+     * @param nodes - the Chat node store (`useChat((value) => value.nodes)`).
+     * @param locations - the Chat Location index (`useChat((value) => value.locations)`).
+     * @param turn - the closing Turn number, or null.
+     */
+    function turnImages(nodes, locations, turn) {
+      if (turn === null || !nodes || !locations) return []
+      if (typeof nodes.get !== 'function' || typeof locations.getTurn !== 'function') return []
+      const keys = locations.getTurn(turn)
+      if (!Array.isArray(keys) || keys.length === 0) return []
+
+      // A replayed window can hold the result without its `tool/call` sibling, so
+      // `call` is `null` and only the callId identifies the tool. Index the turn's
+      // calls first so those results still match.
+      const names = new Map()
+      for (const key of keys) {
+        const node = nodes.get(key)
+        const root = node && node.kind === 'tool-call' && node.data ? node.data.root : undefined
+        if (!root || typeof root.callId !== 'string') continue
+        if (typeof root.name === 'string') names.set(root.callId, root.name)
+      }
+
+      const found = []
+      for (const key of keys) {
+        const node = nodes.get(key)
+        const root = node && node.kind === 'tool-call' && node.data ? node.data.root : undefined
+        if (!root || root.kind !== 'tool-result') continue
+        if (root.isError === true) continue
+        const name = root.call && typeof root.call.name === 'string' ? root.call.name : names.get(root.callId)
+        if (name !== TOOL_NAME) continue
+        const refs = imageRefsOf(root.content)
+        if (refs.length === 0) continue
+        found.push({
+          key: node.key,
+          refs,
+          path: root.meta && typeof root.meta.path === 'string' ? root.meta.path : '',
+        })
+      }
+      return found
+    }
+
+    /** Stand-in store used only when the owner did not hand this seat `useChat`. */
+    const NO_CHAT = { nodes: undefined, locations: undefined }
+
+    /**
+     * Build (once per Session) a loader that mirrors the shipped `loadImage`: an
+     * async resolve plus a synchronous `peek`, both backed by `uiConversation`'s
+     * per-Session URL cache. Caching the loader keeps its identity stable, so
+     * `GeneratedImage`'s effect does not re-fire on every parent render.
+     *
+     * @param conversation - the `uiConversation` service.
+     * @param sessionId - the owning Session.
+     */
+    const loaderCache = new Map()
+    function loaderFor(conversation, sessionId) {
+      const cached = loaderCache.get(sessionId)
+      if (cached !== undefined && cached.conversation === conversation) return cached.load
+      const fail = () => Promise.reject(new Error('uiConversation.imageUrl is unavailable'))
+      const load = (attachment) =>
+        typeof conversation.imageUrl === 'function' ? conversation.imageUrl(sessionId, attachment) : fail()
+      load.peek = (attachment) => {
+        if (typeof conversation.peekImageUrl !== 'function') return undefined
+        try {
+          return conversation.peekImageUrl(sessionId, attachment)
+        } catch {
+          return undefined
+        }
+      }
+      loaderCache.set(sessionId, { conversation, load })
+      return load
+    }
+
+    /**
+     * The `conversation.chat.turnTail` card: this turn's pictures, outside the fold.
+     *
+     * `loadImage` is not an owner prop here, so the URL comes from the
+     * `uiConversation` service by session id. That service face is the same one
+     * the shipped Chat owner wires into `loadImage`, so the two seats share one
+     * cache and never read the attachment bytes twice.
+     *
+     * Both subscriptions select a stable sub-object of the snapshot and the
+     * derived list is memoized. A selector that returned a fresh array would make
+     * `useSyncExternalStore` re-render forever, since it compares with `Object.is`.
+     *
+     * @param props - owner props `turn`, `seq`, `openFile`; standard `useChat`,
+     *   `sessionId`; and this plugin's `t` and `load`.
+     */
+    function GeneratedImagesTail(props) {
+      const t = props.t
+      const turn = props.turn
+      const load = props.load
+      const openFile = props.openFile
+      const useChat = typeof props.useChat === 'function' ? props.useChat : (select) => select(NO_CHAT)
+      const turnNumber = turn && typeof turn.turn === 'number' ? turn.turn : null
+      const nodes = useChat((snapshot) => snapshot.nodes)
+      const locations = useChat((snapshot) => snapshot.locations)
+      const images = React.useMemo(() => turnImages(nodes, locations, turnNumber), [nodes, locations, turnNumber])
+      const [openError, setOpenError] = React.useState(null)
+      // This seat exists to put the picture where the fold cannot reach it, and
+      // the fold is what a COMPLETED Turn does. The shipped AgentTeams card gates
+      // the same way; a Turn whose result is still streaming belongs in the Tool
+      // row above, which is not folded while it runs.
+      if (turn === undefined || turn.status !== 'closed' || images.length === 0) return null
+
+      const children = []
+      for (const entry of images) {
+        for (let index = 0; index < entry.refs.length; index++) {
+          children.push(h(GeneratedImage, { key: entry.key + '-' + index, attachment: entry.refs[index], load, t }))
+        }
+      }
+      const paths = images.map((entry) => entry.path).filter((path) => path !== '')
+      const links = []
+      if (paths.length > 0 && typeof openFile === 'function') {
+        for (const path of paths) {
+          links.push(
+            h(
+              'button',
+              {
+                key: 'open-' + path,
+                type: 'button',
+                className: 'dai-link',
+                onClick: () => {
+                  try {
+                    Promise.resolve(openFile(path)).catch((error) => setOpenError(messageOf(error)))
+                  } catch (error) {
+                    setOpenError(messageOf(error))
+                  }
+                },
+              },
+              t('image.open'),
+            ),
+          )
+        }
+      }
+      if (openError !== null) links.push(h('span', { key: 'openError', className: 'dai-genError' }, t('image.openFailed', { message: openError })))
+
+      return h('div', { className: 'dai-tail' }, [
+        h('div', { key: 'head', className: 'dai-genHead' }, t('image.tailTitle')),
+        h('div', { key: 'body', className: 'dai-genBody' }, children),
+        links.length === 0 ? null : h('div', { key: 'links', className: 'dai-genLinks' }, links),
+      ])
+    }
+
+    /**
      * The `tool.call.toolview` view for this plugin's own tool, dispatched by the
      * wire name `generate_image`.
      *
@@ -950,8 +1114,27 @@ window.__ModuleLoader__.load({
       const api = createApi(ctx)
 
       ctx.slots.inject('tool.call.toolview', () =>
-        ctx.slots.register({ name: 'tool.call.toolview', key: 'generate_image', locale: NS }, (ownerProps) =>
+        ctx.slots.register({ name: 'tool.call.toolview', key: TOOL_NAME, locale: NS }, (ownerProps) =>
           h(GenerateImageRow, Object.assign({}, ownerProps || {}, { fallbackT: t })),
+        ),
+      )
+
+      // The picture has to survive the Turn's process fold: a completed Turn
+      // collapses its Tool rows into 「已完成」 by default, which hides the row
+      // above. `conversation.chat.turnTail` is a Turn-level list seat that is NOT
+      // a process member, so a card there stays in the transcript. The owner does
+      // not hand this seat `loadImage`, but it does hand the standard `sessionId`
+      // and `useChat`, which is everything the card needs.
+      ctx.slots.inject('conversation.chat.turnTail', () =>
+        ctx.slots.register(
+          { name: 'conversation.chat.turnTail', id: 'dsh-auto-image-images', order: 60, locale: NS },
+          (ownerProps) => {
+            const sessionId = ownerProps && ownerProps.sessionId
+            if (typeof sessionId !== 'string' || sessionId === '') return null
+            const conversation = ctx.uiConversation
+            if (conversation === undefined) return null
+            return h(GeneratedImagesTail, Object.assign({}, ownerProps, { t, load: loaderFor(conversation, sessionId) }))
+          },
         ),
       )
 
@@ -984,6 +1167,7 @@ window.__ModuleLoader__.load({
     module.exports.inject = [
       'slots',
       'locale',
+      'uiConversation',
       'remote',
       'remote.session',
       'remote.llm',

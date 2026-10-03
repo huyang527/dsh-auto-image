@@ -1,6 +1,6 @@
 {
   "name": "@local/dsh-auto-image",
-  "version": "1.4.6",
+  "version": "1.4.8",
   "private": true,
   "type": "module",
   "description": "Generate images from the conversation and show them inline.",
@@ -34,6 +34,7 @@
       "inject": [
         "@deepseek-ai/dsh-client-locale",
         "@deepseek-ai/dsh-api-remotes",
+        "@deepseek-ai/dsh-client-ui-conversation",
         "@deepseek-ai/dsh-client-ui-settings",
         "@deepseek-ai/dsh-client-ui-plugin-manager",
         "@deepseek-ai/dsh-client-ui-tool"

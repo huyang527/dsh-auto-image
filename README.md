@@ -23,14 +23,14 @@ pnpm install
 
 # 2) 打包
 pnpm pack
-# → local-dsh-auto-image-1.4.6.tgz
+# → local-dsh-auto-image-1.4.8.tgz
 ```
 
 然后在 DSH 里调 `plugin_manager`：
 
 ```
 action: install_bundle
-target: <源码目录>\local-dsh-auto-image-1.4.6.tgz
+target: <源码目录>\local-dsh-auto-image-1.4.8.tgz
 ```
 
 装完 `node_modules/@local/dsh-auto-image/` 会被物化，条目进入 profile 的
@@ -244,9 +244,27 @@ DSH 里图片有两种来路，插件对两者的处理不一样：
   不依赖 `@deepseek-ai/dsh-tools` 的内部 `defineTool`。
 - 内联图片由客户端这一半自己的 `tool.call.toolview`（键 `generate_image`）渲染。
   不复用宿主的 `tool.call.images`：子槽位只能被一个 entry 声明，第二次声明会在加载时抛错。
+- **折叠**：一轮结束后，`tool-call` 类型的 Chat Node 属于 Turn 的 process 成员
+  （`TURN_PROCESS_INDEPENDENT_KINDS` 里没有 `tool-call`），默认折叠进「已完成」里。所以
+  1.4.7 在 Turn 级的 `conversation.chat.turnTail` 列表槽位（id `dsh-auto-image-images`，
+  order 60）再画一份：它不属于 process，折叠关着时依然可见。这个槽位没有 `loadImage`
+  owner prop，改用 `useChat` 取本轮的 `tool-call` 节点（`data.root` 才是投影后的工具块），
+  再用 `sessionId` + `uiConversation.imageUrl/peekImageUrl` 取图 —— 与宿主同一个
+  per-session URL 缓存，不重复读字节。
 - `tool.call.toolview` 的 owner props 里有 `openFile(path)`，与官方工具行摘要链接走同一条路
   （`dsh-resource://file/session/<sessionId>/<path>` → 侧边栏资源查看器）。图旁边因此有一个
   「打开文件」按钮；`openFile` 抛错或被拒时按钮旁显示原因，不会把这一行打崩。
+  `conversation.chat.turnTail` 同样收到 `openFile`，所以折叠后那个按钮也还在。
+- **别让模型再贴一次路径**（1.4.8）：宿主把 Markdown 图片的 destination 交给它的
+  micromark 解析器，而 CommonMark 会吃掉反斜杠转义 —— `\` 后跟 ASCII 标点就只留标点。
+  于是 `![alt](C:\Users\Administrator\.dsh\...jpg)` 里的 `\.` 变成 `.`，解析后路径成了
+  `C:\Users\Administrator.dsh\...jpg`，`/api/file` 回 404 `FS_NOT_FOUND`，`<img>` 触发
+  `onError`，宿主就画出灰色斜体 `图片无法预览 · <alt>`（宿主的 `image.failed` 文案，
+  不是本插件的字符串）。实测：原样反斜杠路径 404，同样内容的正斜杠路径 200 且字节一致。
+  因此 1.4.8 做两件事：工具结果文本里的路径统一用正斜杠（`markdownSafePath`，Node 与
+  DSH 路径助手都认），并且在 system prompt 里明确禁止把保存路径写成 `![](...)` 或
+  `<img>`（图本来就由工具内联渲染，重复贴只会多出一个失败的占位）。
+  `presentationMeta.path` 仍保留原生反斜杠形式，`openFile` 走的是它。
 - `Config` 全部字段标了 `.volatile()`：设置页改完即生效，不重启、不重载。
 - 改了 `client.js` 后**刷新页面**即可；只有替换已安装的 JS 文件才需要重启 DSH。
 - 源码目录必须保留 `node_modules/`（见「安装」）。
@@ -262,8 +280,9 @@ DSH 里图片有两种来路，插件对两者的处理不一样：
 | 模型可从界面选择 | ✅ 客户端一半注册 `plugins.row.config`（键 `@local/dsh-auto-image#dsh-auto-image`）与 `settings.section`（id `dsh-auto-image`、order 22，与「通用设置」同级），下拉框数据源为 `remote.session.modelCatalog()`，按 provider+id 去重 |
 | 接口地址跟着模型走 | ✅ 1.4.6：选中模型时一次性写 `model` + `baseURL` + `apiKeyEnv`，端点由 provider 的 `settingsNs`/`settingsPath` 解析而来；`_probe_load.mjs` 实测三个 provider 各自解析出正确端点，未声明端点的 provider 明确回退并在界面上标注 |
 | 对话中自动调用 | ✅ 模型按 system prompt 自行调用，无需用户点名工具 |
-| 图片内联显示 | ✅ 返回 `image` 内容块落在 `tool/result` 里，由本插件的 `tool.call.toolview` 渲染成 `<img>`；用户已亲眼确认 |
+| 图片内联显示 | ✅ 1.4.7：返回的 `image` 内容块由本插件的 `tool.call.toolview`（键 `generate_image`）渲染成 `<img>`；因一轮结束后该行会被折进「已完成」，同一张图另由 `conversation.chat.turnTail`（id `dsh-auto-image-images`、order 60）在折叠外再画一份，`cordis_inspect_query` 实测两个槽位 occupant 均 `active: true` |
 | 图片有可打开的链接 | ✅ 1.4.2：行内「打开文件」按钮走 owner prop `openFile(path)` |
+| 不再出现「图片无法预览」 | ✅ 1.4.8：模型曾把保存路径写成 `![猫狗打架](C:\...\.dsh\...jpg)`，CommonMark 吃掉 `\.` 转义后路径变成 `C:\Users\Administrator.dsh\...`，`/api/file` 404，宿主画灰字占位。1.4.8 让工具结果文本输出正斜杠路径并在 system prompt 禁止 `![](...)`；`_probe_mdpath.mjs` 实测 61/61：11 个真实文件的原生反斜杠路径全 404、正斜杠路径全 200 且字节一致 |
 | 工具结果里的图可被模型读懂 | ✅ 1.4.1：请求时搬到相邻 user 消息；实测 3 provider × 3 model × 3 形状 = 9/9 正确，搬之前同形状 8/9 失败（对照组） |
 
 两次端到端实跑：

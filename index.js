@@ -860,6 +860,15 @@ export function apply(ctx, rawConfig) {
     }
   })
 
+  // A Windows path written with backslashes loses characters when it is copied
+  // into Markdown image syntax: CommonMark consumes `\.` -> `.`, so
+  // `...\.dsh\...` becomes `...Administrator.dsh\...` and the host's `<img>`
+  // 404s into its "image.failed" placeholder. Forward slashes name the same file
+  // to Node and to DSH's own path helpers, and carry no backslash escapes, so the
+  // text handed to the model is emitted in that form. `presentationMeta.path`
+  // keeps the native form that the "open file" affordance already resolves.
+  const markdownSafePath = (path) => String(path).replace(/\\/g, '/')
+
   ctx.effect(
     () =>
       ctx.tools.register({
@@ -870,7 +879,7 @@ export function apply(ctx, rawConfig) {
         output: {
           schema: OUTPUT_SCHEMA,
           render: (_args, value) => [
-            { type: 'text', text: `${value.summary}\nSaved to ${value.path}` },
+            { type: 'text', text: `${value.summary}\nSaved to ${markdownSafePath(value.path)}` },
             { type: 'image', attachment: value.image },
           ],
           presentationMeta: (_args, value) => ({ path: value.path }),
@@ -978,6 +987,7 @@ export function apply(ctx, rawConfig) {
             'You can create pictures. When the user asks for an image, illustration, drawing, logo, diagram-as-art or any visual, call the `generate_image` tool instead of describing what the picture would look like.',
             'Write a concrete, self-contained English prompt (subject, style, lighting, composition); do not ask for confirmation first unless the request is genuinely ambiguous.',
             `The tool renders the finished image inline, so never repeat the prompt or claim you cannot produce images. Current image model: ${config.model || 'image-01'}.`,
+            'Never embed the saved file path as a Markdown image (`![alt](path)`) or as inline HTML `<img>`: the picture is already shown by the tool, and a Markdown path containing backslashes is mangled by escape processing so the duplicate fails to load and the UI prints an "image unavailable" placeholder instead. Mention the file only as plain text or a normal link if a path is needed at all.',
           ].join('\n')
         },
       }),
