@@ -57,8 +57,6 @@ window.__ModuleLoader__.load({
       '.dai-control{display:flex;align-items:center;gap:8px;flex-wrap:wrap}',
       '.dai-select{height:36px;min-width:260px;max-width:100%;border:.5px solid var(--dsw-alias-border-l2);border-radius:8px;background:var(--dsw-alias-bg-layer-1);color:var(--dsw-alias-label-primary);font:inherit;font-size:13px;padding:0 10px}',
       '.dai-select:focus-visible{outline:none;border-color:var(--dsw-alias-brand-primary)}',
-      '.dai-input{flex:1 1 180px;min-width:140px;height:36px;border:.5px solid var(--dsw-alias-border-l2);border-radius:8px;background:var(--dsw-alias-bg-layer-1);color:var(--dsw-alias-label-primary);font:inherit;font-size:13px;padding:0 10px}',
-      '.dai-input:focus-visible{outline:none;border-color:var(--dsw-alias-brand-primary)}',
       '.dai-btn{height:32px;padding:0 12px;border:.5px solid var(--dsw-alias-border-l2);border-radius:8px;background:transparent;color:var(--dsw-alias-label-primary);font:inherit;font-size:13px;cursor:pointer}',
       '.dai-btn:hover:not(:disabled){border-color:var(--dsw-alias-brand-primary)}',
       '.dai-btn:disabled{opacity:.5;cursor:default}',
@@ -97,16 +95,15 @@ window.__ModuleLoader__.load({
       'row.title': '生图模型',
       'row.description': '对话里生成图片时使用哪个模型。',
       'field.title': '图片模型',
-      'field.description': '从本机已配置的模型里选择；留空表示使用插件默认值（image-01）。',
+      'field.description':
+        '从本机已配置的模型里选择。选中的模型属于哪个提供商，就把那个提供商的接口地址与密钥引用一并写进插件配置——所以接口地址会跟着模型一起变。',
       'field.default': '使用插件默认值',
-      'field.customLabel': '或手动输入模型名',
-      'field.customPlaceholder': '例如 image-01',
-      'field.apply': '应用',
-      'field.reset': '恢复默认',
       'field.unlisted': '当前值（不在已配置列表中）',
       'field.other': '其他',
       'field.endpoint': '接口地址',
-      'field.empty': '没有读到已配置的模型；下面仍可手动输入。',
+      'field.endpointProvider': '接口地址由提供商「{provider}」自身配置决定',
+      'field.endpointFallback': '提供商「{provider}」没有声明接口地址，仍用插件配置的地址',
+      'field.empty': '没有读到已配置的模型；请先在「设置 → 模型」里添加提供商。',
       'field.loading': '正在读取已配置的模型…',
       'field.saved': '已保存',
       'field.saveFailed': '保存失败：{message}',
@@ -129,16 +126,15 @@ window.__ModuleLoader__.load({
       'row.title': 'Image model',
       'row.description': 'Which model draws pictures in the conversation.',
       'field.title': 'Image model',
-      'field.description': 'Pick one of the models configured on this machine; empty uses the plugin default (image-01).',
+      'field.description':
+        'Pick one of the models configured on this machine. The endpoint and credential reference of the chosen model\'s provider are written into this plugin\'s config as well, so the endpoint follows the model.',
       'field.default': 'Use the plugin default',
-      'field.customLabel': 'Or type a model name',
-      'field.customPlaceholder': 'for example image-01',
-      'field.apply': 'Apply',
-      'field.reset': 'Reset to default',
       'field.unlisted': 'Current value (not in the configured list)',
       'field.other': 'Other',
       'field.endpoint': 'Endpoint',
-      'field.empty': 'No configured model was read; you can still type one below.',
+      'field.endpointProvider': 'The endpoint comes from provider "{provider}" own configuration',
+      'field.endpointFallback': 'Provider "{provider}" declares no endpoint, so the plugin config endpoint still applies',
+      'field.empty': 'No configured model was read; add a provider under Settings → Models first.',
       'field.loading': 'Reading the configured models…',
       'field.saved': 'Saved',
       'field.saveFailed': 'Save failed: {message}',
@@ -209,12 +205,13 @@ window.__ModuleLoader__.load({
       /** The fields this page needs, or empty when the mirror has no value yet. */
       function read() {
         const snap = snapshot()
-        if (snap === undefined) return { model: '', baseURL: '', status: 'unavailable' }
+        if (snap === undefined) return { model: '', baseURL: '', apiKeyEnv: '', status: 'unavailable' }
         const value = snap.value
-        if (value === null || typeof value !== 'object') return { model: '', baseURL: '', status: snap.status }
+        if (value === null || typeof value !== 'object') return { model: '', baseURL: '', apiKeyEnv: '', status: snap.status }
         return {
           model: typeof value.model === 'string' ? value.model : '',
           baseURL: typeof value.baseURL === 'string' ? value.baseURL : '',
+          apiKeyEnv: typeof value.apiKeyEnv === 'string' ? value.apiKeyEnv : '',
           status: snap.status,
         }
       }
@@ -246,12 +243,12 @@ window.__ModuleLoader__.load({
       }
 
       /**
-       * Write one field of this plugin's own config. The shared controller is
-       * preferred (it carries the revision and folds the answer into the settings
-       * mirror); the raw remote call re-reads the revision first.
+       * Write one or more path-addressed edits into this plugin's own config.
+       * The shared controller is preferred (it carries the revision and folds the
+       * answer into the settings mirror); the raw remote call re-reads the
+       * revision first.
        */
-      async function writeField(path, value) {
-        const ops = value === undefined ? [{ op: 'unset', path }] : [{ op: 'set', path, value }]
+      async function writeOps(ops) {
         const target = form()
         if (target !== undefined && typeof target.mutate === 'function') {
           try {
@@ -281,13 +278,108 @@ window.__ModuleLoader__.load({
         }
       }
 
-      /** `''` clears the user-level value so the Config default applies again. */
-      function writeModel(model) {
-        return writeField(['model'], model === '' ? undefined : model)
+      /**
+       * Adopt one catalog entry wholesale.
+       *
+       * `model` alone is not enough: this plugin talks to `{baseURL}/images/generations`,
+       * and a model that is served by a *different* provider needs that provider's
+       * endpoint and credential reference too. Writing the three together is what
+       * makes the endpoint follow the model pick — otherwise the dropdown changes
+       * while the address keeps pointing at whatever the profile patch last set.
+       *
+       * A provider that declares no `baseURL` of its own (the adapter resolves one
+       * from its own catalog) leaves the field alone and falls back to the plugin
+       * patch value; the page says so instead of pretending.
+       *
+       * @param entry - catalog entry, or `undefined` for "use the plugin default".
+       */
+      function writeSelection(entry) {
+        if (entry === undefined || entry.id === '') {
+          return writeOps([
+            { op: 'unset', path: ['model'] },
+            { op: 'unset', path: ['baseURL'] },
+            { op: 'unset', path: ['apiKeyEnv'] },
+          ])
+        }
+        const ops = [{ op: 'set', path: ['model'], value: entry.id }]
+        ops.push(
+          entry.baseURL === undefined || entry.baseURL === ''
+            ? { op: 'unset', path: ['baseURL'] }
+            : { op: 'set', path: ['baseURL'], value: entry.baseURL },
+        )
+        if (typeof entry.apiKeyEnv === 'string' && entry.apiKeyEnv !== '') {
+          ops.push({ op: 'set', path: ['apiKeyEnv'], value: entry.apiKeyEnv })
+        }
+        return writeOps(ops)
       }
 
       /**
-       * The models already configured in this install, in catalog order.
+       * Where each configured provider points, and which credential it names.
+       *
+       * `modelCatalog()` carries no endpoint, so this is the only honest source:
+       * `llm.listConfigurableProviders()` names each provider's settings namespace
+       * and the path its profile lives at, and `settings.describe()` carries that
+       * namespace's layered value (the profile patch included). The walk is the
+       * same one the shipped Models page performs for `apiKeyEnv`.
+       *
+       * @returns a lookup `provider -> { baseURL, apiKeyEnv }`, empty when either
+       *   read is unavailable — a page that cannot resolve endpoints must still
+       *   render its dropdown.
+       */
+      async function loadProviderProfiles() {
+        const llm = remote('llm')
+        const settings = remote('settings')
+        if (
+          llm === undefined ||
+          typeof llm.listConfigurableProviders !== 'function' ||
+          settings === undefined ||
+          typeof settings.describe !== 'function'
+        ) {
+          return new Map()
+        }
+        let entries
+        let views
+        try {
+          const listed = await llm.listConfigurableProviders()
+          entries = listed && listed.ok && Array.isArray(listed.value) ? listed.value : []
+        } catch {
+          return new Map()
+        }
+        try {
+          const answer = await settings.describe()
+          views = answer && answer.ok && answer.value && Array.isArray(answer.value.namespaces) ? answer.value.namespaces : []
+        } catch {
+          return new Map()
+        }
+        const byNs = new Map()
+        for (const view of views) {
+          if (view !== null && typeof view === 'object') byNs.set(String(view.ns), view)
+        }
+        const out = new Map()
+        for (const entry of entries) {
+          if (entry === null || typeof entry !== 'object' || typeof entry.provider !== 'string') continue
+          const view = byNs.get(String(entry.settingsNs))
+          if (view === undefined) continue
+          let node = view.value
+          for (const segment of Array.isArray(entry.settingsPath) ? entry.settingsPath : []) {
+            if (node === null || typeof node !== 'object') {
+              node = undefined
+              break
+            }
+            node = node[segment]
+          }
+          if (node === null || typeof node !== 'object') continue
+          out.set(entry.provider, {
+            baseURL: typeof node.baseURL === 'string' ? node.baseURL : '',
+            apiKeyEnv: typeof node.apiKeyEnv === 'string' ? node.apiKeyEnv : '',
+          })
+        }
+        return out
+      }
+
+      /**
+       * The models already configured in this install, in catalog order, each
+       * carrying the endpoint and credential reference of its own provider.
        * `modelCatalog()` is the composer's own source; provider discovery is the
        * fallback for an install whose catalog came back empty.
        *
@@ -300,17 +392,21 @@ window.__ModuleLoader__.load({
       async function loadModels() {
         const out = []
         const seen = new Set()
+        const profiles = await loadProviderProfiles()
         const push = (provider, id, name, group) => {
           if (typeof id !== 'string' || id === '') return
           const owner = typeof provider === 'string' ? provider : ''
           const key = owner + '\u0000' + id
           if (seen.has(key)) return
           seen.add(key)
+          const profile = profiles.get(owner)
           out.push({
             provider: owner,
             id,
             name: typeof name === 'string' && name !== '' ? name : id,
             group: typeof group === 'string' && group !== '' ? group : owner,
+            baseURL: profile === undefined ? '' : profile.baseURL,
+            apiKeyEnv: profile === undefined ? '' : profile.apiKeyEnv,
           })
         }
 
@@ -398,7 +494,7 @@ window.__ModuleLoader__.load({
         }
       }
 
-      return { read, subscribe, writeModel, loadModels, onCatalogChanged }
+      return { read, subscribe, writeSelection, loadModels, onCatalogChanged }
     }
 
     /** Human-readable text for a thrown value. */
@@ -407,8 +503,10 @@ window.__ModuleLoader__.load({
     }
 
     /**
-     * The selector: a grouped dropdown over the configured models, plus a
-     * free-text fallback so a model the catalog does not list stays reachable.
+     * The selector: a grouped dropdown over the models this install has
+     * configured. There is deliberately no free-text box — a hand-typed name
+     * cannot carry the endpoint and credential reference that the request needs,
+     * so it would silently keep talking to whatever address was there before.
      *
      * @param props - `t` (translate), `api` (this plugin's settings face),
      *   `layout` (`page` for the row's own configuration page, `row` for the
@@ -425,7 +523,6 @@ window.__ModuleLoader__.load({
       const [reading, setReading] = React.useState(true)
       const [busy, setBusy] = React.useState(false)
       const [notice, setNotice] = React.useState(undefined)
-      const [draft, setDraft] = React.useState('')
 
       React.useEffect(() => {
         let alive = true
@@ -456,15 +553,35 @@ window.__ModuleLoader__.load({
         }
       }, [api])
 
+      /**
+       * The catalog entry the current value names, when the catalog lists it.
+       * The same model id can sit behind several providers, so an entry whose
+       * endpoint matches the one already configured wins — that is the provider
+       * the stored value came from.
+       */
+      const picked = React.useMemo(() => {
+        const candidates = models.filter((entry) => entry.id === model)
+        if (candidates.length === 0) return undefined
+        return candidates.find((entry) => entry.baseURL !== '' && entry.baseURL === baseURL) ?? candidates[0]
+      }, [models, model, baseURL])
+
+      /**
+       * Save the whole selection. Passing the catalog entry (not just its id)
+       * is what carries the endpoint and credential reference along, so the
+       * address shown below is the one the next request will actually use.
+       */
       const commit = React.useCallback(
-        (next) => {
+        (entry) => {
           setBusy(true)
           setNotice(undefined)
+          const nextModel = entry === undefined ? '' : entry.id
+          const nextBase = entry === undefined || entry.baseURL === '' ? baseURL : entry.baseURL
           api
-            .writeModel(next)
+            .writeSelection(entry)
             .then((result) => {
               if (result.ok) {
-                setModel(next)
+                setModel(nextModel)
+                setBaseURL(nextBase)
                 setNotice({ kind: 'ok', text: t('field.saved') })
               } else {
                 setNotice({ kind: 'error', text: t('field.saveFailed', { message: result.message }) })
@@ -473,14 +590,14 @@ window.__ModuleLoader__.load({
             .catch((error) => setNotice({ kind: 'error', text: t('field.saveFailed', { message: messageOf(error) }) }))
             .then(() => setBusy(false))
         },
-        [api, t],
+        [api, t, baseURL],
       )
 
       /** Catalog order, grouped by provider; the live value is never dropped. */
       const groups = React.useMemo(() => {
         const list = models.slice()
         if (model !== '' && !list.some((entry) => entry.id === model)) {
-          list.unshift({ provider: '', id: model, name: model, group: t('field.unlisted') })
+          list.unshift({ provider: '', id: model, name: model, group: t('field.unlisted'), baseURL: '', apiKeyEnv: '' })
         }
         const grouped = new Map()
         for (const entry of list) {
@@ -492,14 +609,29 @@ window.__ModuleLoader__.load({
         return [...grouped.entries()]
       }, [models, model, t])
 
+      /**
+       * One option per `provider + model`, because the same model id can be
+       * served by several providers at different endpoints — that is precisely
+       * the case this control exists to get right. The persisted config holds
+       * only the model id, so the selected key is resolved back from the first
+       * catalog entry that names it.
+       */
+      const keyOf = (entry) => (entry.provider || '') + '\u0000' + entry.id
+      const selectedKey = picked === undefined ? (model === '' ? '' : '\u0000' + model) : keyOf(picked)
+      const entryOfKey = (key) => {
+        if (key === '') return undefined
+        const found = models.find((entry) => keyOf(entry) === key)
+        return found === undefined ? { provider: '', id: model, name: model, baseURL: '', apiKeyEnv: '' } : found
+      }
+
       const select = h(
         'select',
         {
           className: 'dai-select',
-          value: model,
+          value: selectedKey,
           disabled: busy,
           'aria-label': t('field.title'),
-          onChange: (event) => commit(event.target.value),
+          onChange: (event) => commit(entryOfKey(event.target.value)),
         },
         [
           h('option', { key: '__default__', value: '' }, t('field.default')),
@@ -510,7 +642,7 @@ window.__ModuleLoader__.load({
               entries.map((entry) =>
                 h(
                   'option',
-                  { key: entry.id, value: entry.id },
+                  { key: keyOf(entry), value: keyOf(entry) },
                   entry.name === entry.id ? entry.id : entry.name + ' · ' + entry.id,
                 ),
               ),
@@ -524,52 +656,43 @@ window.__ModuleLoader__.load({
           ? null
           : h('div', { className: notice.kind === 'ok' ? 'dai-ok' : 'dai-error' }, notice.text)
 
-      /** Free-text fallback + reset; only the full page has room for them. */
+      /**
+       * Where the next request will actually go.
+       *
+       * The selected model's own provider endpoint wins, because picking a model
+       * is what picks the route; the plugin's own `baseURL` is only the fallback
+       * for a provider that declares no endpoint of its own (the adapter then
+       * resolves one) or for a value the catalog does not list. Either way this
+       * line is read out of the live settings mirror, never hard-coded.
+       */
+      const endpointLine = (() => {
+        if (picked !== undefined && picked.baseURL !== '') {
+          return h('div', { key: 'endpoint', className: 'dai-hint' }, t('field.endpoint') + ': ' + picked.baseURL)
+        }
+        if (baseURL === '') return null
+        if (picked !== undefined && picked.provider !== '') {
+          return h(
+            'div',
+            { key: 'endpoint', className: 'dai-hint' },
+            t('field.endpoint') + ': ' + baseURL + ' — ' + t('field.endpointFallback', { provider: picked.provider }),
+          )
+        }
+        return h('div', { key: 'endpoint', className: 'dai-hint' }, t('field.endpoint') + ': ' + baseURL)
+      })()
+
+      /** Only the full page has room for a reset affordance. */
       const extras =
-        layout === 'row'
+        layout === 'row' || model === ''
           ? null
           : h('div', { className: 'dai-control' }, [
-              h('input', {
-                key: 'input',
-                className: 'dai-input',
-                value: draft,
-                disabled: busy,
-                placeholder: t('field.customPlaceholder'),
-                'aria-label': t('field.customLabel'),
-                onChange: (event) => setDraft(event.target.value),
-                onKeyDown: (event) => {
-                  if (event.key !== 'Enter') return
-                  event.preventDefault()
-                  const next = draft.trim()
-                  if (next === '') return
-                  setDraft('')
-                  commit(next)
-                },
-              }),
-              h(
-                'button',
-                {
-                  key: 'apply',
-                  type: 'button',
-                  className: 'dai-btn',
-                  disabled: busy || draft.trim() === '',
-                  onClick: () => {
-                    const next = draft.trim()
-                    if (next === '') return
-                    setDraft('')
-                    commit(next)
-                  },
-                },
-                t('field.apply'),
-              ),
               h(
                 'button',
                 {
                   key: 'reset',
                   type: 'button',
                   className: 'dai-btn',
-                  disabled: busy || model === '',
-                  onClick: () => commit(''),
+                  disabled: busy,
+                  onClick: () => commit(undefined),
                 },
                 t('field.reset'),
               ),
@@ -585,9 +708,7 @@ window.__ModuleLoader__.load({
                   ? h('div', { key: 'empty', className: 'dai-note' }, t('field.empty'))
                   : null,
               noticeNode,
-              model === '' || baseURL === ''
-                ? null
-                : h('div', { key: 'endpoint', className: 'dai-hint' }, t('field.endpoint') + ': ' + baseURL),
+              endpointLine,
             ])
 
       if (layout === 'row') {
@@ -854,11 +975,21 @@ window.__ModuleLoader__.load({
 
     module.exports.apply = apply
     /**
-     * Hard dependencies only: the two seats, translation, and the settings face.
-     * `remote.llm` is deliberately absent — it is an optional fallback, read
-     * through `remote()` which tolerates a namespace that was never injected.
+     * Hard dependencies only: the seats, translation, the settings face, and the
+     * two remote namespaces this page reads the model directory and the provider
+     * profiles from. Both are declared because activation order is not
+     * constrained — reading a namespace that was never injected is what would
+     * silently leave the endpoint line empty.
      */
-    module.exports.inject = ['slots', 'locale', 'remote', 'remote.session', 'remote.settings', 'configForms']
+    module.exports.inject = [
+      'slots',
+      'locale',
+      'remote',
+      'remote.session',
+      'remote.llm',
+      'remote.settings',
+      'configForms',
+    ]
     return module.exports
   },
 })

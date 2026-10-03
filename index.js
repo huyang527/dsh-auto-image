@@ -40,18 +40,20 @@ export const Config = z.object({
     .volatile(),
   baseURL: z
     .string()
-    .description('OpenAI-compatible API root; `/images/generations` is appended to it. Required.')
+    .description(
+      'OpenAI-compatible API root; `/images/generations` is appended to it. Required. The Settings dropdown rewrites this together with `model` and `apiKeyEnv` so the address follows the chosen model.',
+    )
     .default('')
     .volatile(),
   apiKeyEnv: z
     .string()
     .role('credential-ref')
-    .description('Credential name resolved through ctx.credentials, then process.env.')
+    .description('Credential name resolved through ctx.credentials, then process.env. Kept in step with `model` by the Settings dropdown.')
     .default('IMAGE_API_KEY')
     .volatile(),
   model: z
     .string()
-    .description('Image model to request, for example image-01 or gpt-image-2.')
+    .description('Image model to request, for example image-01 or gpt-image-2. Pick it in Settings to carry its provider endpoint along.')
     .default('image-01')
     .volatile(),
   size: z

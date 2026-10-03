@@ -23,14 +23,14 @@ pnpm install
 
 # 2) 打包
 pnpm pack
-# → local-dsh-auto-image-1.4.5.tgz
+# → local-dsh-auto-image-1.4.6.tgz
 ```
 
 然后在 DSH 里调 `plugin_manager`：
 
 ```
 action: install_bundle
-target: <源码目录>\local-dsh-auto-image-1.4.5.tgz
+target: <源码目录>\local-dsh-auto-image-1.4.6.tgz
 ```
 
 装完 `node_modules/@local/dsh-auto-image/` 会被物化，条目进入 profile 的
@@ -96,8 +96,25 @@ target: <源码目录>\local-dsh-auto-image-1.4.5.tgz
 
 插件带一个**浏览器一半**（`client.js`），它把 `model` 从手填文本变成一个下拉框，
 选项来自**这台机器已经配置好的模型**——就是输入框旁模型选择器用的那份目录
-（`remote.session.modelCatalog()`，按 provider 分组）。除此之外还能手动输入一个
-目录里没有的模型名，所以原有用法不受影响。
+（`remote.session.modelCatalog()`，按 provider 分组）。
+
+**没有手填输入框，这是有意的。** 光写一个 `model` 字段是不够的：请求打到
+`{baseURL}/images/generations`，模型换了但 `baseURL` 没换，就会拿新模型名去问旧端点，
+要么 404，要么更糟——被旧端点当成别的模型接单。所以选中一个模型时，
+`model` / `baseURL` / `apiKeyEnv` 三个字段是一次性一起写的：模型的 provider 是谁，
+就把那个 provider 的端点和密钥引用一起写进插件配置。手填的模型名带不了这份归属信息，
+留着它等于留一个「看着换了、其实没换」的入口。
+
+provider 的端点从哪来：`modelCatalog()` 只给 `{id, name}`，没有端点字段，所以端点要另找一份
+真相 —— `remote.llm.listConfigurableProviders()` 给出每个 provider 的
+`settingsNs` 与 `settingsPath`（pi-ai 是 `['providers', provider]`），
+`remote.settings.describe()` 给出该 namespace 的分层取值，按路径走到底就是 provider 自己的
+`baseURL` / `apiKeyEnv`。这与官方「设置 → 模型」页读 `apiKeyEnv` 走的是同一条路
+（asar `:480318-480327`）。
+
+provider 自己没声明 `baseURL` 时（适配器按自己的目录去解析，例如 `minimax-cn`），
+这一格不写，回落到插件配置里的地址，界面上会明说「提供商「X」没有声明接口地址，
+仍用插件配置的地址」，而不是假装那个地址就是它的。
 
 两个入口，同一个控件：
 
@@ -116,6 +133,8 @@ models 10 / plugins 15 / archived-sessions 18 / agent-presets 20 / xmanrui-dsh-i
 模型下拉框按 **`provider + id`** 去重，不按 `id` 去重：一个 profile 里可以有几个 provider
 都挂着同名的 `glm-5.3-flash` 与 `deepseek-flash`（例如厂商网关与内部镜像各挂一份），
 只按 id 去重会把大部分目录静默隐藏 —— 表现就是「新加的 provider 好像从没加上」。
+选项的 value 也是 `provider + id`：同一个 id 在两个 provider 下就是两个选项，
+否则选中的那个永远解析回第一个同名项。
 页面同时订阅 `llm/adapters-updated` / `settings/document-updated` /
 `credentials/record-updated` / `credentials/reference-updated` 与宿主的
 `connection/reset`，provider 拓扑一变就重读目录，不必刷新页面。
@@ -138,8 +157,9 @@ models 10 / plugins 15 / archived-sessions 18 / agent-presets 20 / xmanrui-dsh-i
 `if (!("dshDesktop" in globalThis))` 才注册登录引导，`dshDesktop` 是 Electron preload
 注入的桥，只用来加**桌面专属**能力（快捷键、自动更新、原生手势）。
 
-这个下拉框只写 `model` 一个字段，其余字段（`baseURL`/`apiKeyEnv`/`size`…）
-仍在插件设置里改。「使用插件默认值」等于清掉用户级取值，回落到 `Config` 默认 `image-01`。
+这个下拉框写 `model` + `baseURL` + `apiKeyEnv` 三个字段，其余字段
+（`size` / `quality` / `outputDir`…）仍在插件设置里改。「使用插件默认值」等于清掉这三个
+用户级取值，回落到 `Config` 默认。
 
 > `plugins.row.config` 正是 DSH 给「包自己的配置」的槽位；注册它之后那一行才会
 > 出现「配置」控件（宿主不会自动渲染 schema 表单，这个槽位只有占用者渲染）。
@@ -240,6 +260,7 @@ DSH 里图片有两种来路，插件对两者的处理不一样：
 | 插件自动生成图片 | ✅ `generate_image` 出现在宿主工具清单，`fiberPhase: active` |
 | 模型可由用户配置 | ✅ `Config` 经宿主 `listConfigs` 校验为 `status: schema`；默认 `image-01`，`gpt-image-2` 实测可换 |
 | 模型可从界面选择 | ✅ 客户端一半注册 `plugins.row.config`（键 `@local/dsh-auto-image#dsh-auto-image`）与 `settings.section`（id `dsh-auto-image`、order 22，与「通用设置」同级），下拉框数据源为 `remote.session.modelCatalog()`，按 provider+id 去重 |
+| 接口地址跟着模型走 | ✅ 1.4.6：选中模型时一次性写 `model` + `baseURL` + `apiKeyEnv`，端点由 provider 的 `settingsNs`/`settingsPath` 解析而来；`_probe_load.mjs` 实测三个 provider 各自解析出正确端点，未声明端点的 provider 明确回退并在界面上标注 |
 | 对话中自动调用 | ✅ 模型按 system prompt 自行调用，无需用户点名工具 |
 | 图片内联显示 | ✅ 返回 `image` 内容块落在 `tool/result` 里，由本插件的 `tool.call.toolview` 渲染成 `<img>`；用户已亲眼确认 |
 | 图片有可打开的链接 | ✅ 1.4.2：行内「打开文件」按钮走 owner prop `openFile(path)` |
