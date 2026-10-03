@@ -98,10 +98,10 @@ window.__ModuleLoader__.load({
       'field.description':
         '从本机已配置的模型里选择。选中的模型属于哪个提供商，就把那个提供商的接口地址与密钥引用一并写进插件配置——所以接口地址会跟着模型一起变。',
       'field.default': '使用插件默认值',
+      'field.reset': '恢复默认',
       'field.unlisted': '当前值（不在已配置列表中）',
       'field.other': '其他',
       'field.endpoint': '接口地址',
-      'field.endpointProvider': '接口地址由提供商「{provider}」自身配置决定',
       'field.endpointFallback': '提供商「{provider}」没有声明接口地址，仍用插件配置的地址',
       'field.empty': '没有读到已配置的模型；请先在「设置 → 模型」里添加提供商。',
       'field.loading': '正在读取已配置的模型…',
@@ -129,10 +129,10 @@ window.__ModuleLoader__.load({
       'field.description':
         'Pick one of the models configured on this machine. The endpoint and credential reference of the chosen model\'s provider are written into this plugin\'s config as well, so the endpoint follows the model.',
       'field.default': 'Use the plugin default',
+      'field.reset': 'Reset to default',
       'field.unlisted': 'Current value (not in the configured list)',
       'field.other': 'Other',
       'field.endpoint': 'Endpoint',
-      'field.endpointProvider': 'The endpoint comes from provider "{provider}" own configuration',
       'field.endpointFallback': 'Provider "{provider}" declares no endpoint, so the plugin config endpoint still applies',
       'field.empty': 'No configured model was read; add a provider under Settings → Models first.',
       'field.loading': 'Reading the configured models…',
