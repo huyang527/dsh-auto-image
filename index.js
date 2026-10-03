@@ -40,8 +40,8 @@ export const Config = z.object({
     .volatile(),
   baseURL: z
     .string()
-    .description('OpenAI-compatible API root; `/images/generations` is appended to it.')
-    .default('https://your-endpoint.example/v1')
+    .description('OpenAI-compatible API root; `/images/generations` is appended to it. Required.')
+    .default('')
     .volatile(),
   apiKeyEnv: z
     .string()

@@ -291,11 +291,11 @@ window.__ModuleLoader__.load({
        * `modelCatalog()` is the composer's own source; provider discovery is the
        * fallback for an install whose catalog came back empty.
        *
-       * Dedup keys on `provider + id`, never on `id` alone: this profile configures
-       * the same model ids behind several providers (`provider-a`, `provider-b`,
-       * `provider-c` all advertise `glm-5.3-flash` and `deepseek-flash`), and dropping
-       * by id would silently hide two thirds of the directory — which is exactly
-       * what makes a freshly added provider look like it was never added.
+       * Dedup keys on `provider + id`, never on `id` alone: one profile can advertise
+       * the same model id behind several providers (for example a vendor gateway and
+       * an internal mirror both serving `glm-5.3-flash`), and dropping by id alone
+       * would silently hide most of the directory — which is exactly what makes a
+       * freshly added provider look like it was never added.
        */
       async function loadModels() {
         const out = []

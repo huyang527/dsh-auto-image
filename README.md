@@ -46,7 +46,7 @@ target: <源码目录>\local-dsh-auto-image-1.4.3.tgz
 | 字段 | 默认值 | 说明 |
 | --- | --- | --- |
 | `enabled` | `true` | 关掉后不再注册工具与提示词 |
-| `baseURL` | `https://your-endpoint.example/v1` | OpenAI 兼容的图片接口根地址（换成你自己的服务即可） |
+| `baseURL` | 空 | OpenAI 兼容的图片接口根地址，例如 `https://your-endpoint.example/v1`。**必填**，留空时工具会明确报 `baseURL is not configured` |
 | `apiKeyEnv` | `IMAGE_API_KEY` | 密钥凭据引用名（见下） |
 | `model` | `image-01` | 图片模型名。`image-01` 返回 URL，`gpt-image-2` 返回 base64 |
 | `size` | `1024x1024` | 传给接口的 `size` |
@@ -56,6 +56,22 @@ target: <源码目录>\local-dsh-auto-image-1.4.3.tgz
 | `autoInvoke` | `true` | 是否注入自动调用的 system prompt 段落 |
 | `timeoutMs` | `180000` | 请求超时；工具超时自动加 30 秒缓冲 |
 
+`baseURL` / `apiKeyEnv` / `model` 的默认值是空的或占位的 —— 真实端点属于部署信息，
+不该写进代码。推荐把它放在 **profile 补丁层**里（这个文件每台机器各不相同，不进仓库）：
+
+```yaml
+# ~/.dsh/profiles/<profile>/cordis.patch.yml
+- id: dsh-auto-image
+  disabled: false
+  config:
+    baseURL: https://your-endpoint.example/v1
+    apiKeyEnv: YOUR_IMAGE_API_KEY
+    model: image-01
+```
+
+这三行会在插件自己的 `Config` 之后合并（`loader/volatile-update` 热生效），
+所以界面里仍能看到、也能改这些字段。
+
 ### 密钥
 
 `apiKeyEnv` 填的是**凭据引用名**，不是密钥本身。取值顺序：
@@ -63,7 +79,8 @@ target: <源码目录>\local-dsh-auto-image-1.4.3.tgz
 1. DSH 凭据库 `ctx.credentials.resolve(ref)`（`~/.dsh/.credentials.yaml` 的 `refs:`）；
 2. 回落到同名环境变量 `process.env[ref]`。
 
-默认引用名 `IMAGE_API_KEY`，与 profile 里 `llm-pi-ai` 的 provider-a provider 共用同一个密钥。
+默认引用名 `IMAGE_API_KEY`。想复用 profile 里某个 LLM provider 已经配好的密钥，
+把这里填成那个 provider 的 `apiKeyEnv` 即可。
 
 ### 换模型
 
@@ -96,9 +113,9 @@ target: <源码目录>\local-dsh-auto-image-1.4.3.tgz
 models 10 / plugins 15 / archived-sessions 18 / agent-presets 20 / xmanrui-dsh-im 21 /
 **dsh-auto-image 22** / market 40 / bili 100。
 
-模型下拉框按 **`provider + id`** 去重，不按 `id` 去重：本 profile 的三个 provider
-（`provider-a` / `provider-b` / `provider-c`）都挂了同名的 `glm-5.3-flash` 与 `deepseek-flash`，
-只按 id 去重会把三分之二的目录静默隐藏 —— 表现就是「新加的 provider 好像从没加上」。
+模型下拉框按 **`provider + id`** 去重，不按 `id` 去重：一个 profile 里可以有几个 provider
+都挂着同名的 `glm-5.3-flash` 与 `deepseek-flash`（例如厂商网关与内部镜像各挂一份），
+只按 id 去重会把大部分目录静默隐藏 —— 表现就是「新加的 provider 好像从没加上」。
 页面同时订阅 `llm/adapters-updated` / `settings/document-updated` /
 `credentials/record-updated` / `credentials/reference-updated` 与宿主的
 `connection/reset`，provider 拓扑一变就重读目录，不必刷新页面。
