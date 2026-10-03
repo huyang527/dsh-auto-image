@@ -23,14 +23,14 @@ pnpm install
 
 # 2) 打包
 pnpm pack
-# → local-dsh-auto-image-1.4.3.tgz
+# → local-dsh-auto-image-1.4.5.tgz
 ```
 
 然后在 DSH 里调 `plugin_manager`：
 
 ```
 action: install_bundle
-target: <源码目录>\local-dsh-auto-image-1.4.3.tgz
+target: <源码目录>\local-dsh-auto-image-1.4.5.tgz
 ```
 
 装完 `node_modules/@local/dsh-auto-image/` 会被物化，条目进入 profile 的
@@ -243,7 +243,7 @@ DSH 里图片有两种来路，插件对两者的处理不一样：
 | 对话中自动调用 | ✅ 模型按 system prompt 自行调用，无需用户点名工具 |
 | 图片内联显示 | ✅ 返回 `image` 内容块落在 `tool/result` 里，由本插件的 `tool.call.toolview` 渲染成 `<img>`；用户已亲眼确认 |
 | 图片有可打开的链接 | ✅ 1.4.2：行内「打开文件」按钮走 owner prop `openFile(path)` |
-| 工具结果里的图可被模型读懂 | ✅ 1.4.1：请求时搬到相邻 user 消息；实测 3 provider × 3 model × 3 形状 = 9/9 正确（`_probe_move2.mjs`），搬之前同形状 8/9 失败 |
+| 工具结果里的图可被模型读懂 | ✅ 1.4.1：请求时搬到相邻 user 消息；实测 3 provider × 3 model × 3 形状 = 9/9 正确，搬之前同形状 8/9 失败（对照组） |
 
 两次端到端实跑：
 
