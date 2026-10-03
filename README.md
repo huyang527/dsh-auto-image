@@ -23,14 +23,14 @@ pnpm install
 
 # 2) 打包
 pnpm pack
-# → local-dsh-auto-image-1.4.2.tgz
+# → local-dsh-auto-image-1.4.3.tgz
 ```
 
 然后在 DSH 里调 `plugin_manager`：
 
 ```
 action: install_bundle
-target: <源码目录>\local-dsh-auto-image-1.4.2.tgz
+target: <源码目录>\local-dsh-auto-image-1.4.3.tgz
 ```
 
 装完 `node_modules/@local/dsh-auto-image/` 会被物化，条目进入 profile 的
@@ -46,7 +46,7 @@ target: <源码目录>\local-dsh-auto-image-1.4.2.tgz
 | 字段 | 默认值 | 说明 |
 | --- | --- | --- |
 | `enabled` | `true` | 关掉后不再注册工具与提示词 |
-| `baseURL` | `https://your-endpoint.example/v1` | OpenAI 兼容的图片接口根地址 |
+| `baseURL` | `https://your-endpoint.example/v1` | OpenAI 兼容的图片接口根地址（换成你自己的服务即可） |
 | `apiKeyEnv` | `IMAGE_API_KEY` | 密钥凭据引用名（见下） |
 | `model` | `image-01` | 图片模型名。`image-01` 返回 URL，`gpt-image-2` 返回 base64 |
 | `size` | `1024x1024` | 传给接口的 `size` |
