@@ -1,9 +1,10 @@
 {
   "name": "@local/dsh-auto-image",
-  "version": "1.4.2",
+  "version": "1.4.3",
   "private": true,
   "type": "module",
   "description": "Generate images from the conversation and show them inline.",
+  "license": "MIT",
   "icon": "./assets/icon.svg",
   "exports": {
     ".": "./index.js",
