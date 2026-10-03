@@ -1,0 +1,21 @@
+# Deny everything at the repo root, then re-include only the shipped plugin body.
+# This keeps packaging artifacts, probe/forensics scripts and local state out of git
+# without moving the plugin sources anywhere else.
+/*
+
+# --- shipped plugin body ---
+!/.gitignore
+!/index.js
+!/client.js
+!/package.json
+!/cordis.patch.yml
+!/README.md
+!/LICENSE
+!/locale/
+!/assets/
+
+# never commit credentials or local overrides, even if a parent gets re-included
+*.local
+.env
+.env.*
+.credentials.yaml

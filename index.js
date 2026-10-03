@@ -1,0 +1,992 @@
+/**
+ * dsh-auto-image — generate images from the conversation and show them inline.
+ *
+ * A prompt goes to an OpenAI-compatible `POST {baseURL}/images/generations`
+ * endpoint; everything after that is shared with the rest of DSH:
+ *   1. the bytes are saved through `ctx.attachments.saveImage`, which is what
+ *      lets the card (and the session log) reference the image at all;
+ *   2. a durable copy is written under `<DSH_HOME>/dsh-auto-image/images/`;
+ *   3. the tool result carries `{ type: 'image', attachment }`, so the image
+ *      renders in the conversation.
+ *
+ * The conversational model is told about the tool through
+ * `ctx.systemPrompt.section`, so it calls `generate_image` on its own.
+ *
+ * A second, independent piece is request-level only: `role: 'tool'` pictures
+ * are lifted into a synthetic user message right behind the tool result, because
+ * the OpenAI-compatible upstreams behind this profile ignore an image nested in
+ * `function_call_output`. See the note further down.
+ *
+ * The host half registers a raw ToolDefinition on purpose: it keeps the package
+ * free of every `@deepseek-ai/*` runtime dependency except the schema library,
+ * so it does not have to track the bundled runtime's internal helpers.
+ * @module dsh-auto-image
+ */
+import { randomUUID } from 'node:crypto'
+import { mkdirSync, writeFileSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { join } from 'node:path'
+import z from '@deepseek-ai/schemastery'
+
+/** Services this plugin needs before `apply` runs. */
+export const inject = ['tools', 'attachments', 'credentials', 'systemPrompt']
+
+/** Plugin configuration, editable from the Settings page while the host runs. */
+export const Config = z.object({
+  enabled: z
+    .boolean()
+    .description('Master switch. When off, the tool reports that image generation is disabled.')
+    .default(true)
+    .volatile(),
+  baseURL: z
+    .string()
+    .description('OpenAI-compatible API root; `/images/generations` is appended to it.')
+    .default('https://your-endpoint.example/v1')
+    .volatile(),
+  apiKeyEnv: z
+    .string()
+    .role('credential-ref')
+    .description('Credential name resolved through ctx.credentials, then process.env.')
+    .default('IMAGE_API_KEY')
+    .volatile(),
+  model: z
+    .string()
+    .description('Image model to request, for example image-01 or gpt-image-2.')
+    .default('image-01')
+    .volatile(),
+  size: z
+    .string()
+    .description('Requested image size, for example 1024x1024.')
+    .default('1024x1024')
+    .volatile(),
+  quality: z
+    .string()
+    .description('Optional quality hint; an empty value omits the parameter entirely.')
+    .default('')
+    .volatile(),
+  extraParams: z
+    .string()
+    .description('Optional JSON object merged into the request body for provider-specific fields.')
+    .default('')
+    .volatile(),
+  outputDir: z
+    .string()
+    .description('Directory for durable copies, relative to DSH_HOME (or absolute).')
+    .default('dsh-auto-image/images')
+    .volatile(),
+  autoInvoke: z
+    .boolean()
+    .description('Tell the model about generate_image through the system prompt.')
+    .default(true)
+    .volatile(),
+  timeoutMs: z
+    .number()
+    .min(1000)
+    .max(900000)
+    .step(1)
+    .description('Per-request timeout in milliseconds.')
+    .default(180000)
+    .volatile(),
+  visionBridge: z
+    .boolean()
+    .description(
+      'Let a model that cannot see pictures still answer about them: each such model is offered again as a " (看图)" route that has the picture described by a vision model first.',
+    )
+    .default(true)
+    .volatile(),
+  visionModel: z
+    .string()
+    .description('Model that reads pictures for the bridge. Empty picks the first configured model that accepts images.')
+    .default('')
+    .volatile(),
+  visionProvider: z
+    .string()
+    .description('Provider of visionModel. Empty searches every provider for it.')
+    .default('')
+    .volatile(),
+  bridgeExclude: z
+    .string()
+    .description('Comma-separated model ids the bridge must not wrap.')
+    .default('')
+    .volatile(),
+  visionTimeoutMs: z
+    .number()
+    .min(1000)
+    .max(900000)
+    .step(1)
+    .description('How long one picture may take to read, in milliseconds.')
+    .default(120000)
+    .volatile(),
+  bridgeMaxImages: z
+    .number()
+    .min(1)
+    .max(16)
+    .step(1)
+    .description('Most pictures the bridge reads from a single request.')
+    .default(4)
+    .volatile(),
+})
+
+const MEDIA_TYPES = ['image/png', 'image/jpeg', 'image/webp', 'image/gif']
+
+/**
+ * A compiled (raw JSON Schema) description of `ImageAttachmentRef`, exactly as
+ * `ctx.attachments.saveImage` returns it. `ctx.tools.register` validates
+ * `output.schema` as raw JSON Schema, so `required` is a string array here
+ * rather than the boolean form the authoring DSL uses.
+ */
+const IMAGE_VALUE_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['attachmentId', 'mediaType', 'bytes', 'width', 'height'],
+  properties: {
+    attachmentId: { type: 'string' },
+    mediaType: { type: 'string', enum: MEDIA_TYPES },
+    bytes: { type: 'integer' },
+    width: { type: 'integer' },
+    height: { type: 'integer' },
+    name: { type: 'string' },
+    originalDimensions: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['width', 'height'],
+      properties: { width: { type: 'integer' }, height: { type: 'integer' } },
+    },
+  },
+}
+
+const OUTPUT_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['prompt', 'model', 'summary', 'path', 'image'],
+  properties: {
+    prompt: { type: 'string' },
+    model: { type: 'string' },
+    summary: { type: 'string' },
+    path: { type: 'string' },
+    source: { type: 'string', enum: ['b64_json', 'url'] },
+    image: IMAGE_VALUE_SCHEMA,
+  },
+}
+
+const PARAMETERS = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    prompt: {
+      type: 'string',
+      description: 'What the picture should show. Be concrete: subject, style, lighting, composition.',
+    },
+    size: {
+      type: 'string',
+      description: 'Optional size override such as 1024x1024; defaults to the configured size.',
+    },
+    model: {
+      type: 'string',
+      description: 'Optional image model override; defaults to the configured model.',
+    },
+  },
+  required: ['prompt'],
+}
+
+/** Detect an image media type from the leading bytes, mirroring the host sniff. */
+function sniffMediaType(data) {
+  const bytes = data
+  if (bytes.length >= 8 && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47 && bytes[4] === 0x0d && bytes[5] === 0x0a && bytes[6] === 0x1a && bytes[7] === 0x0a) return 'image/png'
+  if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return 'image/jpeg'
+  if (bytes.length >= 6 && bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x38 && (bytes[4] === 0x37 || bytes[4] === 0x39) && bytes[5] === 0x61) return 'image/gif'
+  if (bytes.length >= 12 && bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x46 && bytes[8] === 0x57 && bytes[9] === 0x45 && bytes[10] === 0x42 && bytes[11] === 0x50) return 'image/webp'
+  return undefined
+}
+
+const EXTENSIONS = { 'image/png': 'png', 'image/jpeg': 'jpg', 'image/webp': 'webp', 'image/gif': 'gif' }
+
+/** Join a configured directory onto DSH_HOME unless it is already absolute. */
+function resolveOutputDir(configured) {
+  const home = process.env.DSH_HOME || join(homedir(), '.dsh')
+  const dir = configured.trim() || 'dsh-auto-image/images'
+  return /^([A-Za-z]:[\\/]|[\\/])/.test(dir) ? dir : join(home, dir)
+}
+
+/** Copy a resolved plugin config into plain data, unwrapping volatile refs. */
+function plainConfig(value, seen = new Set()) {
+  if (value === null || typeof value !== 'object') return value
+  if (typeof value.get === 'function' && !Array.isArray(value)) return value.get()
+  if (value instanceof Date) return value
+  if (seen.has(value)) return undefined
+  seen.add(value)
+  if (Array.isArray(value)) return value.map((entry) => plainConfig(entry, seen))
+  const out = {}
+  for (const [key, entry] of Object.entries(value)) {
+    if (typeof entry === 'function') continue
+    out[key] = plainConfig(entry, seen)
+  }
+  return out
+}
+
+/** Parse the optional provider-specific JSON fragment once per call. */
+function parseExtraParams(raw) {
+  const text = typeof raw === 'string' ? raw.trim() : ''
+  if (text === '') return {}
+  let parsed
+  try {
+    parsed = JSON.parse(text)
+  } catch (error) {
+    throw new Error(`extraParams is not valid JSON: ${error.message}`)
+  }
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('extraParams must be a JSON object')
+  }
+  return parsed
+}
+
+/** Resolve the API key through the credential store, then the environment. */
+async function resolveApiKey(ctx, name) {
+  const ref = typeof name === 'string' ? name.trim() : ''
+  if (ref !== '') {
+    try {
+      const resolved = await ctx.credentials.resolve(ref)
+      if (resolved !== undefined && resolved.value !== '') return resolved.value
+    } catch {
+      /* fall through to the environment */
+    }
+  }
+  const env = ref !== '' ? process.env[ref] : undefined
+  if (env !== undefined && env !== '') return env
+  throw new Error(
+    ref === ''
+      ? 'no image API credential is configured: set apiKeyEnv in the dsh-auto-image settings'
+      : `no credential named "${ref}" is configured: store it in DSH credentials or export it in the environment`,
+  )
+}
+
+/** Turn one OpenAI-compatible response item into image bytes. */
+async function readImagePayload(item, signal) {
+  if (typeof item?.b64_json === 'string' && item.b64_json.length > 0) {
+    return { data: new Uint8Array(Buffer.from(item.b64_json, 'base64')), source: 'b64_json' }
+  }
+  if (typeof item?.url === 'string' && item.url.length > 0) {
+    const response = await fetch(item.url, { signal })
+    if (!response.ok) throw new Error(`could not download the generated image: HTTP ${response.status}`)
+    return { data: new Uint8Array(await response.arrayBuffer()), source: 'url' }
+  }
+  throw new Error('the image endpoint returned neither b64_json nor url')
+}
+
+/* ------------------------------------------------------------------ *
+ * Reading pictures with a model that cannot see
+ *
+ * DSH itself refuses a prompt carrying a picture when the selected model
+ * does not declare `image` input (`session/attachment-invalid`), and an
+ * adapter that declares `image` it cannot serve is refused by the provider.
+ * So a model that cannot see needs a *second route* that declares `image`
+ * and converts every picture to text before the real model is called:
+ * `registerAdapter` owns that route, and because the composer lists every
+ * registered route, "model (看图)" becomes selectable in the picker.
+ *
+ * The conversion runs a side call through `ctx.llm.stream` against a model
+ * that really does accept images. Two rules are load-bearing:
+ *   - the picture must stay a real `{ type: 'image', attachment }` block
+ *     until `attachments.readImage` hands back its bytes, because a
+ *     hand-built block carrying only a path or base64 is not resolvable;
+ *   - a failure turns into one fixed placeholder string, never a path and
+ *     never the error text, so a transient outage cannot churn the prompt
+ *     cache or invite the model to read the file itself.
+ * ------------------------------------------------------------------ */
+
+const BRIDGE_SUFFIX = ' (看图)'
+const BRIDGE_MARK = 'dsh-auto-image bridge:'
+
+/**
+ * Model ids that are picture *generators*, not readers.
+ *
+ * A generation model such as `image-01` or `gpt-image-2` is configured with no
+ * `input:` array, so DSH treats it as text-only and the bridge would happily
+ * offer a " (看图)" twin that cannot describe anything — the upstream answers
+ * `not supported on the Chat Completions endpoint`. The configured generation
+ * model is excluded by name; this pattern catches its siblings.
+ */
+const BRIDGE_GENERATOR = /(^|[-_/])(image|img|dall[-_]?e|flux|sdxl|stable[-_]?diffusion|seedream|kolors)([-_/]|$)/i
+
+const BRIDGE_PLACEHOLDER = {
+  store: '[A pasted picture could not be read: the attachment store did not return it. Tell the user this one picture is unavailable.]',
+  media: '[A pasted picture could not be read: its media type is not supported. Tell the user this one picture is unavailable.]',
+  engine: '[A pasted picture could not be read: the vision model failed. Tell the user, and offer to try again.]',
+  budget:
+    '[Another pasted picture was not read because this request already reached the picture limit. Tell the user how many were read and offer to look at the rest one at a time.]',
+}
+
+const BRIDGE_QUESTION =
+  'Describe this picture for a reader who cannot see it. Report what it shows, any visible text verbatim, and the dominant colours. Answer in the same language the user has been using, in at most 8 sentences. Do not mention that you are a model.'
+
+/** Media types `attachments.readImage` can hand back, and their file extensions. */
+const BRIDGE_EXTENSIONS = {
+  'image/png': 'png',
+  'image/jpeg': 'jpg',
+  'image/webp': 'webp',
+  'image/gif': 'gif',
+}
+
+/**
+ * Ask a vision model about one picture.
+ *
+ * `ctx.llm.stream` accepts a hand-built request — the loop-request marker is
+ * an object-identity set, not a rule — so the picture travels the normal
+ * adapter path with its attachment reference intact.
+ */
+async function describeImage(ctx, vision, ref, stored, mediaType, signal) {
+  const data = stored.data
+  if (data === undefined || data === null || data.byteLength === 0) {
+    throw new Error('the attachment store returned no bytes')
+  }
+
+  const image = {
+    type: 'image',
+    attachment: {
+      attachmentId: String(stored.ref?.attachmentId ?? ref.attachmentId),
+      mediaType,
+      bytes: Math.round(stored.ref?.bytes ?? ref.bytes),
+      width: Math.round(stored.ref?.width ?? ref.width),
+      height: Math.round(stored.ref?.height ?? ref.height),
+      ...(ref.name === undefined ? {} : { name: ref.name }),
+    },
+  }
+
+  const request = {
+    provider: vision.provider,
+    model: vision.model,
+    messages: [
+      {
+        role: 'user',
+        content: [
+          { type: 'text', text: BRIDGE_QUESTION },
+          image,
+        ],
+      },
+    ],
+    signal,
+  }
+
+  let text = ''
+  let failure = ''
+  for await (const chunk of ctx.llm.stream(request)) {
+    if (chunk === null || typeof chunk !== 'object') continue
+    if (chunk.type === 'text-delta') text += String(chunk.text ?? '')
+    else if (chunk.type === 'finish') {
+      const reason = chunk.reason
+      if (reason?.kind === 'error') failure = String(reason.failure?.message ?? 'the vision call failed')
+      else if (reason?.kind === 'aborted' && signal?.aborted !== true) failure = String(reason.failure?.message ?? 'the vision call was aborted')
+    }
+  }
+  const answer = text.trim()
+  if (answer === '') throw new Error(failure || 'the vision model returned no text')
+  return answer
+}
+
+/**
+ * Convert one request's messages, picture by picture, with a bounded budget.
+ *
+ * Every picture block is replaced — one that is over budget becomes a fixed
+ * notice rather than staying an image — because the upstream model cannot take
+ * an image at all and a leftover block would be stripped into a sha256 stub by
+ * DSH's own text-only projection further down the pipeline. Pictures that share
+ * an attachment are read once.
+ */
+function makeConverter(ctx, vision, maxImages) {
+  return async function convert(messages, signal) {
+    if (!Array.isArray(messages)) return messages
+    const seen = new Map()
+    let remaining = maxImages
+    let touched = false
+    const out = []
+
+    for (const message of messages) {
+      const content = message?.content
+      if (!Array.isArray(content) || !content.some((block) => block?.type === 'image')) {
+        out.push(message)
+        continue
+      }
+      const next = []
+      let changed = false
+      for (const block of content) {
+        if (block?.type !== 'image') {
+          next.push(block)
+          continue
+        }
+        const key = String(block?.attachment?.attachmentId ?? '')
+        let text = seen.get(key)
+        if (text === undefined) {
+          if (remaining <= 0) text = BRIDGE_PLACEHOLDER.budget
+          else {
+            remaining -= 1
+            text = await readOne(ctx, vision, block.attachment, signal)
+          }
+          seen.set(key, text)
+        }
+        changed = true
+        next.push({ type: 'text', text })
+      }
+      if (!changed) {
+        out.push(message)
+        continue
+      }
+      touched = true
+      out.push({ ...message, content: next })
+    }
+
+    return touched ? out : messages
+  }
+}
+
+/**
+ * One picture to text, with every failure collapsed into a fixed placeholder.
+ * The bytes are read once here and handed to the vision call, so a store
+ * failure and a vision failure stay distinguishable without a second read.
+ */
+async function readOne(ctx, vision, ref, signal) {
+  let stored
+  try {
+    stored = await ctx.attachments.readImage(ref, signal)
+  } catch {
+    return BRIDGE_PLACEHOLDER.store
+  }
+  if (stored === undefined || stored === null || stored.data === undefined || stored.ref === undefined) {
+    return BRIDGE_PLACEHOLDER.store
+  }
+  const mediaType = stored.ref.mediaType ?? ref.mediaType
+  if (Object.hasOwn(BRIDGE_EXTENSIONS, mediaType) === false) return BRIDGE_PLACEHOLDER.media
+  try {
+    const answer = await describeImage(ctx, vision, ref, stored, mediaType, signal)
+    return `${BRIDGE_MARK} read by ${vision.provider}/${vision.model}\n${answer}`
+  } catch {
+    return BRIDGE_PLACEHOLDER.engine
+  }
+}
+
+/**
+ * Install the bridge. One wrapper route per provider that has at least one
+ * model worth wrapping; every route is withdrawn with this effect.
+ *
+ * Registration is deferred to a macrotask because the outer context does not
+ * necessarily hold `llm` yet while the bundle is still loading, and the
+ * routes are re-checked whenever the adapter table changes.
+ */
+function installVisionBridge(ctx, live) {
+  let disposed = false
+  const routes = new Map()
+  let scanning = false
+  let pending = false
+
+  const forget = () => {
+    for (const entry of routes.values()) {
+      try {
+        entry.registration()
+      } catch {
+        /* the registration was already torn down */
+      }
+    }
+    routes.clear()
+  }
+
+  const scan = async () => {
+    if (disposed) return
+    if (scanning) {
+      pending = true
+      return
+    }
+    scanning = true
+    try {
+      const llm = ctx.get('llm')
+      if (llm === undefined || typeof llm.registerAdapter !== 'function' || typeof llm.stream !== 'function') return
+      const config = live()
+      if (config.visionBridge === false) {
+        forget()
+        return
+      }
+      const vision = await pickVision(llm, config)
+      if (vision === undefined) {
+        forget()
+        return
+      }
+      const excluded = new Set(
+        String(config.bridgeExclude || '')
+          .split(',')
+          .map((entry) => entry.trim())
+          .filter((entry) => entry !== ''),
+      )
+      // The configured generation model is never a reader: a text-only image
+      // model (image-01, gpt-image-2) declares `text` and would otherwise gain
+      // a twin route that cannot describe anything.
+      const generation = String(config.model || '').trim()
+      if (generation !== '') excluded.add(generation)
+      const convert = makeConverter(ctx, vision, Math.max(1, Math.round(config.bridgeMaxImages) || 4))
+      const providers = llm.listProviders()
+      const wanted = new Set()
+      for (const provider of providers) {
+        if (typeof provider?.id !== 'string' || provider.id === '' || provider.id.startsWith('dsh-auto-image-')) continue
+        const wrap = await wrapCandidates(llm, provider.id, excluded)
+        if (wrap.length > 0) wanted.add(provider.id)
+      }
+
+      // Drop routes whose provider lost every wrap-able model.
+      for (const [upstream, entry] of [...routes.entries()]) {
+        if (wanted.has(upstream)) continue
+        try {
+          entry.registration()
+        } catch {
+          /* already gone */
+        }
+        routes.delete(upstream)
+      }
+
+      for (const upstream of wanted) {
+        if (routes.has(upstream)) continue
+        const routeId = `dsh-auto-image-${Buffer.from(upstream, 'utf8').toString('hex')}`
+        try {
+          routes.set(upstream, registerBridgeRoute(ctx, llm, upstream, routeId, convert, excluded))
+        } catch {
+          /* a duplicate route (hot reload residue) must not stop the others */
+        }
+      }
+    } finally {
+      scanning = false
+      if (pending) {
+        pending = false
+        setTimeout(() => {
+          void scan()
+        }, 0)
+      }
+    }
+  }
+
+  const onUpdated = () => {
+    setTimeout(() => {
+      void scan()
+    }, 0)
+  }
+
+  ctx.effect(() => {
+    ctx.on('llm/adapters-updated', onUpdated)
+    setTimeout(() => {
+      void scan()
+    }, 0)
+    return () => {
+      disposed = true
+      forget()
+    }
+  }, 'dsh-auto-image: vision bridge')
+}
+
+/** Wrap-able = the model does not already declare that it accepts pictures. */
+async function wrapCandidates(llm, upstream, excluded) {
+  const answer = []
+  let models
+  try {
+    models = await llm.listModels(upstream)
+  } catch {
+    return answer
+  }
+  for (const model of Array.isArray(models) ? models : []) {
+    if (typeof model?.id !== 'string' || model.id === '' || excluded.has(model.id)) continue
+    if (BRIDGE_GENERATOR.test(model.id)) continue
+    let info
+    try {
+      info = await llm.resolveModelInfo(upstream, model.id)
+    } catch {
+      continue
+    }
+    if (Array.isArray(info?.inputModalities) && info.inputModalities.includes('image')) continue
+    answer.push({ id: model.id, name: model.name ?? model.id, description: info?.description ?? model.description })
+  }
+  return answer
+}
+
+/** Register the wrapper route for one provider. */
+function registerBridgeRoute(ctx, llm, upstream, routeId, convert, excluded) {
+  const label = (name) => `${name}${BRIDGE_SUFFIX}`
+
+  const registration = llm.registerAdapter([routeId], {
+    providerInfo(provider) {
+      return { id: provider, name: label(upstream) }
+    },
+    providerRetryPolicy() {
+      try {
+        return typeof llm.providerRetryPolicy === 'function' ? llm.providerRetryPolicy(upstream) : undefined
+      } catch {
+        return undefined
+      }
+    },
+    imageRequestPricing() {
+      return undefined
+    },
+    async listModels() {
+      const models = await wrapCandidates(llm, upstream, excluded)
+      return models.map((model) => ({
+        provider: routeId,
+        id: model.id,
+        name: label(model.name),
+        ...(model.description === undefined ? {} : { description: model.description }),
+        // Declared, not verified: the route exists precisely because the text
+        // model cannot take a picture, and the conversion happens in `stream`.
+        inputModalities: ['text', 'image'],
+      }))
+    },
+    async resolveModel(_provider, model) {
+      const info = await llm.resolveModelInfo(upstream, model)
+      if (Array.isArray(info?.inputModalities) && info.inputModalities.includes('image')) {
+        // Already multimodal: this route must not claim it, or the request would
+        // be converted needlessly and the picker would show a pointless twin.
+        throw new Error(`model "${model}" already accepts images and is not bridged by dsh-auto-image`)
+      }
+      return {
+        ...info,
+        provider: routeId,
+        id: model,
+        name: label(info?.name ?? model),
+        inputModalities: ['text', 'image'],
+      }
+    },
+    async prepareCall(provider, model, signal) {
+      return { model: await this.resolveModel(provider, model, signal), stream: (options) => this.stream(options) }
+    },
+    // NOT `async`: the host dispatches with `stream(options)[Symbol.asyncIterator]()`,
+    // so a Promise-wrapped generator would be rejected as "not async iterable".
+    stream(options) {
+      return (async function* bridgeStream() {
+        const original = Array.isArray(options?.messages) ? options.messages : []
+        // An assistant turn carries `replayState`, and DSH drops it the moment
+        // the provider belongs to a different adapter than the one that logged
+        // it — so this route's own turns are handed back to the upstream first.
+        const restored = restoreAssistantSource(original, routeId, upstream)
+        let messages = restored
+        let info
+        try {
+          info = await llm.resolveModelInfo(upstream, options.model)
+        } catch {
+          info = undefined
+        }
+        const sees = Array.isArray(info?.inputModalities) && info.inputModalities.includes('image')
+        if (!sees) {
+          try {
+            messages = await convert(restored, options?.signal)
+          } catch {
+            messages = restored
+          }
+        }
+        yield* llm.stream({ ...options, provider: upstream, messages })
+      })()
+    },
+  })
+
+  return { registration, routeId }
+}
+
+/** Hand assistant turns this route claims back to the provider that made them. */
+function restoreAssistantSource(messages, routeId, upstream) {
+  let touched = false
+  const out = []
+  for (const message of messages) {
+    const source = message?.source
+    if (message?.role === 'assistant' && source?.kind === 'model' && source.provider === routeId) {
+      touched = true
+      out.push({ ...message, source: { ...source, provider: upstream } })
+      continue
+    }
+    out.push(message)
+  }
+  return touched ? out : messages
+}
+
+/* ------------------------------------------------------------------ *
+ * Pictures a tool handed back
+ *
+ * A tool result may carry `{ type: 'image', attachment }` — that is how
+ * this plugin's own `generate_image` and the built-in `read_image` show
+ * their picture. On the wire it lands inside the tool result, and the
+ * OpenAI-compatible upstreams behind this profile ignore an image nested
+ * there: they answer as if the tool had returned nothing, whichever model
+ * is selected. The same picture inside a plain user message is read
+ * correctly by every one of them.
+ *
+ * So one request-level projection lifts the pictures out of a tool result
+ * into a synthetic user message right behind it. It runs on the request
+ * copy only — nothing is ever written back to the session log, so the
+ * built-in image-offload channel keeps addressing the stored original by
+ * `seq` plus image index, and no message ever changes role durably.
+ * ------------------------------------------------------------------ */
+
+/** Requests this plugin has already re-issued; breaks the nested dispatch. */
+const RELOCATED = new WeakSet()
+
+/** Stable opening line for the synthetic message, never a path or a digest. */
+const TOOL_IMAGE_HEADER = 'Pictures returned by the tool call above:'
+
+/** What an image-only tool result keeps so its own turn stays representable. */
+const TOOL_IMAGE_NOTE = '(this tool call returned pictures; they follow in the next message)'
+
+/**
+ * Lift every picture out of a tool result into a following user message.
+ *
+ * Returns `null` when there is nothing to move, so an ordinary request keeps
+ * its exact original message objects and the caller can fall through. Only
+ * `role === 'tool'` messages are considered: an assistant turn's pictures are
+ * a different problem, and `user` messages already work.
+ */
+function moveToolImages(messages) {
+  if (!Array.isArray(messages)) return null
+  let touched = false
+  const out = []
+
+  for (const message of messages) {
+    const content = message?.content
+    if (message?.role !== 'tool' || !Array.isArray(content)) {
+      out.push(message)
+      continue
+    }
+    const kept = []
+    const images = []
+    for (const block of content) {
+      // An offloaded occurrence is already a placeholder; leave it where the
+      // offload channel put it instead of moving a stub into a user message.
+      if (block?.type === 'image' && block.offloaded !== true) images.push(block)
+      else kept.push(block)
+    }
+    if (images.length === 0) {
+      out.push(message)
+      continue
+    }
+
+    touched = true
+    const text = kept.filter((block) => block?.type === 'text' && typeof block.text === 'string' && block.text !== '')
+    out.push({ ...message, content: text.length > 0 ? text : [{ type: 'text', text: TOOL_IMAGE_NOTE }] })
+    out.push({
+      role: 'user',
+      id: randomUUID(),
+      content: [{ type: 'text', text: TOOL_IMAGE_HEADER }, ...images],
+    })
+  }
+
+  return touched ? out : null
+}
+
+/**
+ * Re-issue a request whose tool results carried pictures.
+ *
+ * A `llm/stream` listener cannot replace the dispatched request — the adapter
+ * dispatch is already bound to the original argument when the prepared call
+ * exists — so the only working move is to short-circuit and dispatch a new
+ * request of our own. The two host invariant plugins are registered with
+ * `prepend`, so they still see the untouched original first; the re-issued
+ * request carries no agent-loop marker, which is exactly why the loop's
+ * own reconstruction invariant lets it through.
+ */
+function installToolImageRelay(scope) {
+  scope.on(
+    'llm/stream',
+    (options, next) => {
+      if (options === null || typeof options !== 'object') return next()
+      if (RELOCATED.has(options)) return next()
+      const messages = moveToolImages(options.messages)
+      if (messages === null) return next()
+      const llm = scope.get('llm')
+      if (llm === undefined || typeof llm.stream !== 'function') return next()
+      const request = { ...options, messages }
+      RELOCATED.add(request)
+      return llm.stream(request)
+    },
+    { global: true },
+  )
+}
+/**
+ * Choose the model that reads pictures: the configured one, else the first
+ * model anywhere that declares it accepts images.
+ */
+async function pickVision(llm, config) {
+  const wantedProvider = String(config.visionProvider || '').trim()
+  const wantedModel = String(config.visionModel || '').trim()
+  const candidates = []
+  let providers
+  try {
+    providers = llm.listProviders()
+  } catch {
+    return undefined
+  }
+  for (const provider of Array.isArray(providers) ? providers : []) {
+    if (typeof provider?.id !== 'string' || provider.id === '' || provider.id.startsWith('dsh-auto-image-')) continue
+    if (wantedProvider !== '' && provider.id !== wantedProvider) continue
+    let models
+    try {
+      models = await llm.listModels(provider.id)
+    } catch {
+      continue
+    }
+    for (const model of Array.isArray(models) ? models : []) {
+      if (typeof model?.id !== 'string' || model.id === '') continue
+      let info
+      try {
+        info = await llm.resolveModelInfo(provider.id, model.id)
+      } catch {
+        continue
+      }
+      if (!Array.isArray(info?.inputModalities) || !info.inputModalities.includes('image')) continue
+      if (wantedModel !== '' && model.id !== wantedModel) continue
+      candidates.push({ provider: provider.id, model: model.id })
+    }
+  }
+  if (candidates.length === 0) return undefined
+  if (wantedModel !== '') {
+    return candidates.find((entry) => entry.model === wantedModel) ?? candidates[0]
+  }
+  return candidates[0]
+}
+
+export function apply(ctx, rawConfig) {
+  let served = null
+  const initial = plainConfig(rawConfig) ?? {}
+  const live = () => ({ ...initial, ...(served ?? {}) })
+
+  // DSH 0.1.7+ / 0.2.x re-merge volatile profile entries in place and announce
+  // the changed paths; re-reading the config through the same schema keeps the
+  // Settings page edits live without a host restart.
+  ctx.on('loader/volatile-update', () => {
+    try {
+      const row = typeof ctx.get === 'function' ? ctx.get('settings')?.describe?.() : undefined
+      const found = Array.isArray(row) ? row.find((entry) => String(entry?.ns ?? '').includes('dsh-auto-image')) : undefined
+      if (found?.value !== undefined) served = plainConfig(found.value) ?? null
+    } catch {
+      /* keep the previously served values */
+    }
+  })
+
+  ctx.effect(
+    () =>
+      ctx.tools.register({
+        name: 'generate_image',
+        description:
+          'Generate a picture from a text prompt and show it inline in the conversation. Use it when the user asks for an image, illustration, drawing, logo, or picture; write the prompt yourself from the request.',
+        parameters: PARAMETERS,
+        output: {
+          schema: OUTPUT_SCHEMA,
+          render: (_args, value) => [
+            { type: 'text', text: `${value.summary}\nSaved to ${value.path}` },
+            { type: 'image', attachment: value.image },
+          ],
+          presentationMeta: (_args, value) => ({ path: value.path }),
+        },
+        isConcurrencySafe: () => false,
+        timeoutMs: (live().timeoutMs || 180000) + 30000,
+        async execute(args, exec) {
+          const config = live()
+          if (config.enabled === false) throw new Error('image generation is disabled in the dsh-auto-image settings')
+
+          const prompt = typeof args?.prompt === 'string' ? args.prompt.trim() : ''
+          if (prompt === '') throw new Error('prompt must be a non-empty string')
+          const model = (typeof args?.model === 'string' && args.model.trim()) || config.model || 'image-01'
+          const size = (typeof args?.size === 'string' && args.size.trim()) || config.size || '1024x1024'
+          const baseURL = String(config.baseURL || '').replace(/\/+$/, '')
+          if (baseURL === '') throw new Error('baseURL is not configured')
+
+          const apiKey = await resolveApiKey(ctx, config.apiKeyEnv)
+          const body = {
+            model,
+            prompt,
+            n: 1,
+            ...(size ? { size } : {}),
+            ...(config.quality ? { quality: config.quality } : {}),
+            ...parseExtraParams(config.extraParams),
+          }
+
+          const controller = new AbortController()
+          const timer = setTimeout(() => controller.abort(new Error('image request timed out')), config.timeoutMs || 180000)
+          const onAbort = () => controller.abort(exec?.signal?.reason)
+          if (exec?.signal) exec.signal.addEventListener('abort', onAbort, { once: true })
+          let response
+          try {
+            response = await fetch(`${baseURL}/images/generations`, {
+              method: 'POST',
+              headers: { 'content-type': 'application/json', authorization: `Bearer ${apiKey}` },
+              body: JSON.stringify(body),
+              signal: controller.signal,
+            })
+          } catch (error) {
+            throw new Error(`image request to ${baseURL} failed: ${error.message}`)
+          } finally {
+            clearTimeout(timer)
+            if (exec?.signal) exec.signal.removeEventListener('abort', onAbort)
+          }
+
+          if (!response.ok) {
+            const detail = await response.text().catch(() => '')
+            throw new Error(`image endpoint returned HTTP ${response.status}${detail ? `: ${detail.slice(0, 500)}` : ''}`)
+          }
+          const payload = await response.json().catch(() => undefined)
+          const item = Array.isArray(payload?.data) ? payload.data[0] : undefined
+          if (item === undefined) {
+            const reason = payload?.error?.message ?? payload?.message ?? 'no image was returned'
+            throw new Error(`image endpoint returned no image: ${reason}`)
+          }
+
+          const { data, source } = await readImagePayload(item, controller.signal)
+          if (data.byteLength === 0) throw new Error('image endpoint returned empty image data')
+          const mediaType = sniffMediaType(data)
+          if (mediaType === undefined) throw new Error('the returned bytes are not a PNG/JPEG/WebP/GIF image')
+
+          const attachments = ctx.get('attachments')
+          if (attachments === undefined) throw new Error('no attachment service is mounted, so the image cannot be shown inline')
+          const stamp = new Date().toISOString().replace(/[:.]/g, '-')
+          const name = `generated-${stamp}.${EXTENSIONS[mediaType]}`
+          const ref = await attachments.saveImage({ data, mediaType, name })
+
+          const image = {
+            attachmentId: String(ref.attachmentId),
+            mediaType: ref.mediaType,
+            bytes: Math.round(ref.bytes),
+            width: Math.round(ref.width),
+            height: Math.round(ref.height),
+            ...(ref.name === undefined ? {} : { name: ref.name }),
+          }
+
+          const dir = resolveOutputDir(config.outputDir)
+          mkdirSync(dir, { recursive: true })
+          const path = join(dir, name)
+          writeFileSync(path, data)
+
+          return {
+            prompt,
+            model,
+            summary: `Generated a ${image.width}x${image.height} ${image.mediaType} image with ${model}.`,
+            path,
+            source,
+            image,
+          }
+        },
+      }),
+    'dsh-auto-image: tool generate_image',
+  )
+
+  ctx.effect(
+    () =>
+      ctx.systemPrompt.section({
+        name: 'tool:image-generation',
+        order: 121,
+        text: () => {
+          const config = live()
+          if (config.enabled === false || config.autoInvoke === false) return ''
+          return [
+            'You can create pictures. When the user asks for an image, illustration, drawing, logo, diagram-as-art or any visual, call the `generate_image` tool instead of describing what the picture would look like.',
+            'Write a concrete, self-contained English prompt (subject, style, lighting, composition); do not ask for confirmation first unless the request is genuinely ambiguous.',
+            `The tool renders the finished image inline, so never repeat the prompt or claim you cannot produce images. Current image model: ${config.model || 'image-01'}.`,
+          ].join('\n')
+        },
+      }),
+    'dsh-auto-image: system prompt',
+  )
+
+  // Both request-level features need the LLM service, which is not part of this
+  // plugin's own `inject`: they are mounted on a sub-scope so a profile without
+  // `llm` simply gets neither instead of a failed load.
+  ctx.inject(['llm'], (scope) => {
+    installToolImageRelay(scope)
+    installVisionBridge(scope, live)
+  })
+}

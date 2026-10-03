@@ -1,0 +1,864 @@
+/**
+ * dsh-auto-image — client half (what renders inside the app window).
+ *
+ * "Client" is not "a website". DSH names this half `platform: "web"` because it
+ * is plain browser JavaScript, but it is the very UI the desktop app shows:
+ * `@deepseek-ai/dsh-desktop-host` boots the desktop profile and hands Electron
+ * the loopback URL (`http://127.0.0.1:19387`), and Electron loads exactly that
+ * URL into its own window. So a slot registered here lands in the desktop app's
+ * settings panel — there is no second, separate web UI.
+ *
+ * The missing piece of the plugin's configuration story: choose the image model
+ * from the models this DSH already has configured, instead of typing a name.
+ *
+ * Two seats for the configuration story, plus one for the result itself:
+ *   - `plugins.row.config`, keyed `<package name>#<row id>`. This is the seat
+ *     DSH gives a bundle's own configuration: registering it is what gives the
+ *     plugin's row a **Configure** control, and the page it opens is this
+ *     component. The owner passes the row's settings form in `ownerProps.form`;
+ *     this half writes through the shared `configForms` service instead, so the
+ *     page behaves the same however it was opened.
+ *   - `settings.section`, id `dsh-auto-image`, order 22 — this plugin's own seat
+ *     in the settings navigation, a sibling of 通用设置 rather than a row buried
+ *     inside it. The shell maps the registration to a nav row and renders the
+ *     component into the content column; the component paints its own panel.
+ *   - `tool.call.toolview`, keyed `generate_image`, so the finished picture is
+ *     drawn in the transcript. Without it the shipped generic row flattens the
+ *     result to JSON and the user reads a file path instead of seeing the image.
+ *
+ * Models come from `remote.session.modelCatalog()` — the composer's own source,
+ * i.e. exactly what this install has configured. A hand-typed value stays
+ * possible and stays selectable, so nothing that used to work stops working.
+ *
+ * Loaded by `@deepseek-ai/dsh-client-modules` as
+ * `window.__ModuleLoader__.load({ id: <package name>, factory })`.
+ */
+
+window.__ModuleLoader__.load({
+  id: '@local/dsh-auto-image',
+  factory: (require) => {
+    const module = { exports: {} }
+    const React = require('react')
+    const h = React.createElement
+
+    /** Settings namespace: the loader entry id of the patch row in cordis.patch.yml. */
+    const NS = 'dsh-auto-image'
+    /** `plugins.row.config` key: `<package name>#<row id>`. */
+    const ROW_KEY = '@local/dsh-auto-image#dsh-auto-image'
+    const CSS_TAG_ID = '@local/dsh-auto-image/client.css'
+
+    const css = [
+      '.dai-field{display:flex;flex-direction:column;gap:8px;padding:16px 0}',
+      '.dai-fieldSection{padding:8px 0 0}',
+      '.dai-title{color:var(--dsw-alias-label-primary);font-size:14px;line-height:20px}',
+      '.dai-desc{color:var(--dsw-alias-label-secondary);font-size:12px;line-height:18px}',
+      '.dai-row{display:flex;align-items:center;justify-content:space-between;gap:24px;padding:16px 0;border-bottom:.5px solid var(--dsw-alias-border-l2)}',
+      '.dai-rowMain{min-width:0}',
+      '.dai-control{display:flex;align-items:center;gap:8px;flex-wrap:wrap}',
+      '.dai-select{height:36px;min-width:260px;max-width:100%;border:.5px solid var(--dsw-alias-border-l2);border-radius:8px;background:var(--dsw-alias-bg-layer-1);color:var(--dsw-alias-label-primary);font:inherit;font-size:13px;padding:0 10px}',
+      '.dai-select:focus-visible{outline:none;border-color:var(--dsw-alias-brand-primary)}',
+      '.dai-input{flex:1 1 180px;min-width:140px;height:36px;border:.5px solid var(--dsw-alias-border-l2);border-radius:8px;background:var(--dsw-alias-bg-layer-1);color:var(--dsw-alias-label-primary);font:inherit;font-size:13px;padding:0 10px}',
+      '.dai-input:focus-visible{outline:none;border-color:var(--dsw-alias-brand-primary)}',
+      '.dai-btn{height:32px;padding:0 12px;border:.5px solid var(--dsw-alias-border-l2);border-radius:8px;background:transparent;color:var(--dsw-alias-label-primary);font:inherit;font-size:13px;cursor:pointer}',
+      '.dai-btn:hover:not(:disabled){border-color:var(--dsw-alias-brand-primary)}',
+      '.dai-btn:disabled{opacity:.5;cursor:default}',
+      '.dai-note{color:var(--dsw-alias-label-secondary);font-size:12px;line-height:18px}',
+      '.dai-hint{color:var(--dsw-alias-label-secondary);font-size:12px;line-height:18px;word-break:break-all}',
+      '.dai-error{color:var(--dsw-alias-state-error-primary);font-size:12px;line-height:18px}',
+      '.dai-ok{color:var(--dsw-alias-state-success-primary);font-size:12px;line-height:18px}',
+      '.dai-gen{display:flex;flex-direction:column;gap:8px;padding:4px 0}',
+      '.dai-genHead{color:var(--dsw-alias-label-primary);font-size:13px;line-height:18px}',
+      '.dai-genState{color:var(--dsw-alias-label-secondary);font-size:12px;line-height:18px}',
+      '.dai-genBody{display:flex;flex-wrap:wrap;gap:8px}',
+      '.dai-img{display:flex;align-items:center;justify-content:center;border:.5px solid var(--dsw-alias-border-l2);border-radius:10px;background:var(--dsw-alias-bg-layer-2);overflow:hidden}',
+      '.dai-imgEl{display:block;width:auto;height:auto;max-width:min(420px,100%);max-height:420px}',
+      '.dai-imgState{padding:28px 36px;color:var(--dsw-alias-label-secondary);font-size:12px}',
+      '.dai-genMeta{color:var(--dsw-alias-label-secondary);font-size:12px;line-height:18px;white-space:pre-wrap;word-break:break-all}',
+      '.dai-genError{color:var(--dsw-alias-state-error-primary);font-size:12px;line-height:18px;white-space:pre-wrap;word-break:break-all}',
+      '.dai-genLinks{display:flex;align-items:center;gap:8px;flex-wrap:wrap}',
+      '.dai-link{height:28px;padding:0 10px;border:.5px solid var(--dsw-alias-border-l2);border-radius:8px;background:transparent;color:var(--dsw-alias-brand-primary);font:inherit;font-size:12px;line-height:18px;cursor:pointer}',
+      '.dai-link:hover{border-color:var(--dsw-alias-brand-primary)}',
+      '.dai-section{display:flex;flex-direction:column;gap:4px;width:100%;max-width:640px;padding:4px 0 24px}',
+    ].join('')
+
+    if (
+      typeof document !== 'undefined' &&
+      document.querySelector('style[data-plugin-css=' + JSON.stringify(CSS_TAG_ID) + ']') === null
+    ) {
+      const tag = document.createElement('style')
+      tag.dataset.plugin = '@local/dsh-auto-image'
+      tag.dataset.pluginCss = CSS_TAG_ID
+      tag.textContent = css
+      document.head.appendChild(tag)
+    }
+
+    const zh = {
+      'nav': '自动生图',
+      'row.title': '生图模型',
+      'row.description': '对话里生成图片时使用哪个模型。',
+      'field.title': '图片模型',
+      'field.description': '从本机已配置的模型里选择；留空表示使用插件默认值（image-01）。',
+      'field.default': '使用插件默认值',
+      'field.customLabel': '或手动输入模型名',
+      'field.customPlaceholder': '例如 image-01',
+      'field.apply': '应用',
+      'field.reset': '恢复默认',
+      'field.unlisted': '当前值（不在已配置列表中）',
+      'field.other': '其他',
+      'field.endpoint': '接口地址',
+      'field.empty': '没有读到已配置的模型；下面仍可手动输入。',
+      'field.loading': '正在读取已配置的模型…',
+      'field.saved': '已保存',
+      'field.saveFailed': '保存失败：{message}',
+      'summary': '生图模型：{model}',
+      'image.title': '生成的图片',
+      'image.generating': '正在生成图片…',
+      'image.loading': '正在载入图片…',
+      'image.unavailable': '图片载入失败。',
+      'image.alt': '生成的图片',
+      'image.failed': '生成失败',
+      'image.empty': '这次调用没有返回图片。',
+      'image.open': '打开文件',
+      'image.openFailed': '无法打开：{message}',
+      'section.title': '自动生图',
+      'section.description': '选择对话里生成图片时使用的模型。',
+    }
+
+    const en = {
+      'nav': 'Auto image',
+      'row.title': 'Image model',
+      'row.description': 'Which model draws pictures in the conversation.',
+      'field.title': 'Image model',
+      'field.description': 'Pick one of the models configured on this machine; empty uses the plugin default (image-01).',
+      'field.default': 'Use the plugin default',
+      'field.customLabel': 'Or type a model name',
+      'field.customPlaceholder': 'for example image-01',
+      'field.apply': 'Apply',
+      'field.reset': 'Reset to default',
+      'field.unlisted': 'Current value (not in the configured list)',
+      'field.other': 'Other',
+      'field.endpoint': 'Endpoint',
+      'field.empty': 'No configured model was read; you can still type one below.',
+      'field.loading': 'Reading the configured models…',
+      'field.saved': 'Saved',
+      'field.saveFailed': 'Save failed: {message}',
+      'summary': 'Image model: {model}',
+      'image.title': 'Generated image',
+      'image.generating': 'Generating the image…',
+      'image.loading': 'Loading the image…',
+      'image.unavailable': 'The image could not be loaded.',
+      'image.alt': 'Generated image',
+      'image.failed': 'Generation failed',
+      'image.empty': 'This call returned no image.',
+      'image.open': 'Open file',
+      'image.openFailed': 'Could not open: {message}',
+      'section.title': 'Auto image',
+      'section.description': 'Choose the model used to draw pictures in the conversation.',
+    }
+
+    /**
+     * The settings face. Services are read lazily and defensively: a missing
+     * service degrades this page to "show what we have, report what failed"
+     * instead of tearing the registration down.
+     *
+     * Access is by property (`ctx.remote.session`), never by dotted `ctx.get`,
+     * because a Cordis sub-service is only reachable once its inject name was
+     * declared — see the exported `inject` below.
+     * @param ctx - the browser plugin context.
+     */
+    function createApi(ctx) {
+      const forms = () => {
+        try {
+          return ctx.configForms
+        } catch {
+          return undefined
+        }
+      }
+
+      const remote = (leaf) => {
+        try {
+          const root = ctx.remote
+          if (root === undefined || root === null) return undefined
+          return leaf === undefined ? root : root[leaf]
+        } catch {
+          return undefined
+        }
+      }
+
+      /** The shared per-namespace form: revision handling and the write queue. */
+      const form = () => {
+        const service = forms()
+        if (service === undefined || typeof service.get !== 'function') return undefined
+        try {
+          return service.get(NS)
+        } catch {
+          return undefined
+        }
+      }
+
+      const snapshot = () => {
+        const target = form()
+        if (target === undefined || typeof target.getSnapshot !== 'function') return undefined
+        try {
+          return target.getSnapshot()
+        } catch {
+          return undefined
+        }
+      }
+
+      /** The fields this page needs, or empty when the mirror has no value yet. */
+      function read() {
+        const snap = snapshot()
+        if (snap === undefined) return { model: '', baseURL: '', status: 'unavailable' }
+        const value = snap.value
+        if (value === null || typeof value !== 'object') return { model: '', baseURL: '', status: snap.status }
+        return {
+          model: typeof value.model === 'string' ? value.model : '',
+          baseURL: typeof value.baseURL === 'string' ? value.baseURL : '',
+          status: snap.status,
+        }
+      }
+
+      function subscribe(listener) {
+        const target = form()
+        if (target === undefined || typeof target.subscribe !== 'function') return () => {}
+        try {
+          return target.subscribe(listener)
+        } catch {
+          return () => {}
+        }
+      }
+
+      /** The namespace view the Host serves; ids carry an `include:` directory prefix. */
+      async function describeNamespace() {
+        const settings = remote('settings')
+        if (settings === undefined || typeof settings.describe !== 'function') return undefined
+        try {
+          const answer = await settings.describe()
+          if (!answer || !answer.ok || !answer.value) return undefined
+          const list = Array.isArray(answer.value.namespaces) ? answer.value.namespaces : []
+          const exact = list.find((view) => view !== null && typeof view === 'object' && view.ns === NS)
+          if (exact !== undefined) return exact
+          return list.find((view) => view !== null && typeof view === 'object' && String(view.ns).endsWith(NS))
+        } catch {
+          return undefined
+        }
+      }
+
+      /**
+       * Write one field of this plugin's own config. The shared controller is
+       * preferred (it carries the revision and folds the answer into the settings
+       * mirror); the raw remote call re-reads the revision first.
+       */
+      async function writeField(path, value) {
+        const ops = value === undefined ? [{ op: 'unset', path }] : [{ op: 'set', path, value }]
+        const target = form()
+        if (target !== undefined && typeof target.mutate === 'function') {
+          try {
+            const snap = snapshot()
+            const ok = await target.mutate(ops, snap === undefined ? undefined : snap.revision)
+            if (ok) return { ok: true }
+          } catch {
+            /* fall through to the raw write */
+          }
+        }
+        const settings = remote('settings')
+        if (settings === undefined || typeof settings.mutate !== 'function') {
+          return { ok: false, message: 'settings/unavailable' }
+        }
+        try {
+          const view = await describeNamespace()
+          const answer = await settings.mutate(
+            view === undefined ? NS : view.ns,
+            ops,
+            view === undefined ? undefined : view.revision,
+          )
+          if (answer && answer.ok) return { ok: true }
+          const message = answer && answer.error && answer.error.message ? answer.error.message : 'settings/refused'
+          return { ok: false, message }
+        } catch (error) {
+          return { ok: false, message: error instanceof Error ? error.message : String(error) }
+        }
+      }
+
+      /** `''` clears the user-level value so the Config default applies again. */
+      function writeModel(model) {
+        return writeField(['model'], model === '' ? undefined : model)
+      }
+
+      /**
+       * The models already configured in this install, in catalog order.
+       * `modelCatalog()` is the composer's own source; provider discovery is the
+       * fallback for an install whose catalog came back empty.
+       *
+       * Dedup keys on `provider + id`, never on `id` alone: this profile configures
+       * the same model ids behind several providers (`provider-a`, `provider-b`,
+       * `provider-c` all advertise `glm-5.3-flash` and `deepseek-flash`), and dropping
+       * by id would silently hide two thirds of the directory — which is exactly
+       * what makes a freshly added provider look like it was never added.
+       */
+      async function loadModels() {
+        const out = []
+        const seen = new Set()
+        const push = (provider, id, name, group) => {
+          if (typeof id !== 'string' || id === '') return
+          const owner = typeof provider === 'string' ? provider : ''
+          const key = owner + '\u0000' + id
+          if (seen.has(key)) return
+          seen.add(key)
+          out.push({
+            provider: owner,
+            id,
+            name: typeof name === 'string' && name !== '' ? name : id,
+            group: typeof group === 'string' && group !== '' ? group : owner,
+          })
+        }
+
+        const sessions = remote('session')
+        if (sessions !== undefined && typeof sessions.modelCatalog === 'function') {
+          try {
+            const answer = await sessions.modelCatalog()
+            if (answer && answer.ok && answer.value && Array.isArray(answer.value.groups)) {
+              for (const group of answer.value.groups) {
+                const models = Array.isArray(group.models) ? group.models : []
+                for (const model of models) push(group.id, model.id, model.name, group.name)
+              }
+            }
+          } catch {
+            /* fall through to discovery */
+          }
+        }
+
+        const llm = remote('llm')
+        if (out.length === 0 && llm !== undefined && typeof llm.listConfigurableProviders === 'function' && typeof llm.discoverModels === 'function') {
+          try {
+            const listed = await llm.listConfigurableProviders()
+            const entries = listed && listed.ok && Array.isArray(listed.value) ? listed.value : []
+            for (const entry of entries) {
+              try {
+                const found = await llm.discoverModels(entry.settingsNs, {})
+                const models = found && found.ok && Array.isArray(found.value) ? found.value : []
+                for (const model of models) push(entry.provider, model.id, model.name, entry.displayName || entry.provider)
+              } catch {
+                /* one provider failing discovery must not hide the others */
+              }
+            }
+          } catch {
+            /* no discovery available */
+          }
+        }
+
+        return out
+      }
+
+      /**
+       * The provider topology moved: a model was added, removed or reconfigured.
+       * Settings → 模型 and the composer's own picker both re-read the catalog on
+       * these events, so this page must too — otherwise a model configured after
+       * the page was opened never shows up in the dropdown until a reload.
+       *
+       * `llm/adapters-updated` is the registry fan-out for exactly that ("the
+       * configurable-provider directory gained or lost entries"); the document and
+       * credential events cover a model whose declared modalities or route were
+       * edited in place, and `connection/reset` covers a Host restart.
+       *
+       * @param listener - called once per invalidation.
+       * @returns a disposer releasing every subscription made.
+       */
+      function onCatalogChanged(listener) {
+        const root = remote()
+        if (root === undefined || root === null || typeof root.$on !== 'function') return () => {}
+        const disposers = []
+        const forward = (name) => {
+          try {
+            const off = root.$on(name, listener)
+            if (typeof off === 'function') disposers.push(off)
+          } catch {
+            /* one unforwarded event must not disable the rest */
+          }
+        }
+        for (const name of [
+          'llm/adapters-updated',
+          'settings/document-updated',
+          'credentials/record-updated',
+          'credentials/reference-updated',
+        ]) {
+          forward(name)
+        }
+        if (typeof ctx.on === 'function') {
+          try {
+            const off = ctx.on('connection/reset', listener)
+            if (typeof off === 'function') disposers.push(off)
+          } catch {
+            /* optional */
+          }
+        }
+        return () => {
+          for (const dispose of disposers) dispose()
+        }
+      }
+
+      return { read, subscribe, writeModel, loadModels, onCatalogChanged }
+    }
+
+    /** Human-readable text for a thrown value. */
+    function messageOf(error) {
+      return error instanceof Error ? error.message : String(error)
+    }
+
+    /**
+     * The selector: a grouped dropdown over the configured models, plus a
+     * free-text fallback so a model the catalog does not list stays reachable.
+     *
+     * @param props - `t` (translate), `api` (this plugin's settings face),
+     *   `layout` (`page` for the row's own configuration page, `row` for the
+     *   General-settings row, which draws its own label and value).
+     */
+    function ModelControl(props) {
+      const t = props.t
+      const api = props.api
+      const layout = props.layout
+      const initial = api.read()
+      const [models, setModels] = React.useState([])
+      const [model, setModel] = React.useState(initial.model)
+      const [baseURL, setBaseURL] = React.useState(initial.baseURL)
+      const [reading, setReading] = React.useState(true)
+      const [busy, setBusy] = React.useState(false)
+      const [notice, setNotice] = React.useState(undefined)
+      const [draft, setDraft] = React.useState('')
+
+      React.useEffect(() => {
+        let alive = true
+        const reload = () => {
+          api
+            .loadModels()
+            .then((found) => {
+              if (!alive) return
+              setModels(found)
+              setReading(false)
+            })
+            .catch(() => {
+              if (alive) setReading(false)
+            })
+        }
+        reload()
+        const off = api.subscribe(() => {
+          const next = api.read()
+          setModel(next.model)
+          setBaseURL(next.baseURL)
+        })
+        const offCatalog =
+          typeof api.onCatalogChanged === 'function' ? api.onCatalogChanged(reload) : () => {}
+        return () => {
+          alive = false
+          if (typeof off === 'function') off()
+          if (typeof offCatalog === 'function') offCatalog()
+        }
+      }, [api])
+
+      const commit = React.useCallback(
+        (next) => {
+          setBusy(true)
+          setNotice(undefined)
+          api
+            .writeModel(next)
+            .then((result) => {
+              if (result.ok) {
+                setModel(next)
+                setNotice({ kind: 'ok', text: t('field.saved') })
+              } else {
+                setNotice({ kind: 'error', text: t('field.saveFailed', { message: result.message }) })
+              }
+            })
+            .catch((error) => setNotice({ kind: 'error', text: t('field.saveFailed', { message: messageOf(error) }) }))
+            .then(() => setBusy(false))
+        },
+        [api, t],
+      )
+
+      /** Catalog order, grouped by provider; the live value is never dropped. */
+      const groups = React.useMemo(() => {
+        const list = models.slice()
+        if (model !== '' && !list.some((entry) => entry.id === model)) {
+          list.unshift({ provider: '', id: model, name: model, group: t('field.unlisted') })
+        }
+        const grouped = new Map()
+        for (const entry of list) {
+          const key = entry.group || t('field.other')
+          const bucket = grouped.get(key)
+          if (bucket === undefined) grouped.set(key, [entry])
+          else bucket.push(entry)
+        }
+        return [...grouped.entries()]
+      }, [models, model, t])
+
+      const select = h(
+        'select',
+        {
+          className: 'dai-select',
+          value: model,
+          disabled: busy,
+          'aria-label': t('field.title'),
+          onChange: (event) => commit(event.target.value),
+        },
+        [
+          h('option', { key: '__default__', value: '' }, t('field.default')),
+          ...groups.map(([label, entries]) =>
+            h(
+              'optgroup',
+              { key: label, label },
+              entries.map((entry) =>
+                h(
+                  'option',
+                  { key: entry.id, value: entry.id },
+                  entry.name === entry.id ? entry.id : entry.name + ' · ' + entry.id,
+                ),
+              ),
+            ),
+          ),
+        ],
+      )
+
+      const noticeNode =
+        notice === undefined
+          ? null
+          : h('div', { className: notice.kind === 'ok' ? 'dai-ok' : 'dai-error' }, notice.text)
+
+      /** Free-text fallback + reset; only the full page has room for them. */
+      const extras =
+        layout === 'row'
+          ? null
+          : h('div', { className: 'dai-control' }, [
+              h('input', {
+                key: 'input',
+                className: 'dai-input',
+                value: draft,
+                disabled: busy,
+                placeholder: t('field.customPlaceholder'),
+                'aria-label': t('field.customLabel'),
+                onChange: (event) => setDraft(event.target.value),
+                onKeyDown: (event) => {
+                  if (event.key !== 'Enter') return
+                  event.preventDefault()
+                  const next = draft.trim()
+                  if (next === '') return
+                  setDraft('')
+                  commit(next)
+                },
+              }),
+              h(
+                'button',
+                {
+                  key: 'apply',
+                  type: 'button',
+                  className: 'dai-btn',
+                  disabled: busy || draft.trim() === '',
+                  onClick: () => {
+                    const next = draft.trim()
+                    if (next === '') return
+                    setDraft('')
+                    commit(next)
+                  },
+                },
+                t('field.apply'),
+              ),
+              h(
+                'button',
+                {
+                  key: 'reset',
+                  type: 'button',
+                  className: 'dai-btn',
+                  disabled: busy || model === '',
+                  onClick: () => commit(''),
+                },
+                t('field.reset'),
+              ),
+            ])
+
+      const status =
+        layout === 'row'
+          ? noticeNode
+          : h('div', { className: 'dai-field' }, [
+              reading
+                ? h('div', { key: 'reading', className: 'dai-note' }, t('field.loading'))
+                : models.length === 0
+                  ? h('div', { key: 'empty', className: 'dai-note' }, t('field.empty'))
+                  : null,
+              noticeNode,
+              model === '' || baseURL === ''
+                ? null
+                : h('div', { key: 'endpoint', className: 'dai-hint' }, t('field.endpoint') + ': ' + baseURL),
+            ])
+
+      if (layout === 'row') {
+        return h('div', { className: 'dai-row' }, [
+          h('div', { key: 'main', className: 'dai-rowMain' }, [
+            h('div', { key: 'title', className: 'dai-title' }, t('row.title')),
+            h('div', { key: 'desc', className: 'dai-desc' }, t('row.description')),
+            status,
+          ]),
+          h('div', { key: 'control', className: 'dai-control' }, select),
+        ])
+      }
+
+      return h('div', { className: layout === 'section' ? 'dai-field dai-fieldSection' : 'dai-field' }, [
+        layout === 'section'
+          ? null
+          : h('div', { key: 'head' }, [
+              h('div', { key: 'title', className: 'dai-title' }, t('field.title')),
+              h('div', { key: 'desc', className: 'dai-desc' }, t('field.description')),
+            ]),
+        h('div', { key: 'select', className: 'dai-control' }, select),
+        extras,
+        status,
+      ])
+    }
+
+    /** Media types the platform's image loader accepts; anything else is not renderable. */
+    const IMAGE_MEDIA_TYPES = ['image/png', 'image/jpeg', 'image/webp', 'image/gif']
+
+    /** A positive integer — the same check the shipped image view performs. */
+    function positiveInt(value) {
+      return typeof value === 'number' && Number.isInteger(value) && value > 0
+    }
+
+    /**
+     * Collect the image references out of a finished tool result.
+     *
+     * The host writes the very same entry shape that the shipped `read_image` view
+     * validates and then hands to `loadImage`, so we re-validate it here: a
+     * malformed reference must degrade to text, never to a broken `<img>`.
+     * @param content - the result node's `content` blocks.
+     */
+    function imageRefsOf(content) {
+      if (!Array.isArray(content)) return []
+      const refs = []
+      for (const block of content) {
+        if (!block || block.type !== 'image') continue
+        const ref = block.attachment
+        if (!ref || typeof ref.attachmentId !== 'string' || ref.attachmentId === '') continue
+        if (!IMAGE_MEDIA_TYPES.includes(ref.mediaType)) continue
+        if (!positiveInt(ref.bytes) || !positiveInt(ref.width) || !positiveInt(ref.height)) continue
+        refs.push(ref)
+      }
+      return refs
+    }
+
+    /** Every well-formed text block of a result, joined. */
+    function textOf(content) {
+      if (!Array.isArray(content)) return ''
+      const parts = []
+      for (const block of content) {
+        if (block && block.type === 'text' && typeof block.text === 'string' && block.text !== '') parts.push(block.text)
+      }
+      return parts.join('\n').trim()
+    }
+
+    /**
+     * One image, loaded through the platform's own attachment loader.
+     *
+     * `load(attachment)` resolves to a displayable URL, and the loader carries a
+     * synchronous `peek` for an already-cached attachment — using it first keeps a
+     * re-render from flashing a placeholder over an image that is already there.
+     */
+    function GeneratedImage(props) {
+      const { attachment, load, t } = props
+      const [url, setUrl] = React.useState(() => {
+        if (typeof load.peek !== 'function') return null
+        try {
+          return load.peek(attachment) || null
+        } catch {
+          return null
+        }
+      })
+      const [failed, setFailed] = React.useState(false)
+
+      React.useEffect(() => {
+        if (url !== null || failed) return undefined
+        let live = true
+        Promise.resolve(load(attachment)).then(
+          (next) => {
+            if (live) setUrl(next)
+          },
+          () => {
+            if (live) setFailed(true)
+          },
+        )
+        return () => {
+          live = false
+        }
+      }, [attachment, load, url, failed])
+
+      const state = failed ? t('image.unavailable') : t('image.loading')
+      return h(
+        'div',
+        { className: 'dai-img' },
+        url === null
+          ? h('div', { className: 'dai-imgState' }, state)
+          : h('img', { className: 'dai-imgEl', src: url, alt: t('image.alt') }),
+      )
+    }
+
+    /**
+     * The `tool.call.toolview` view for this plugin's own tool, dispatched by the
+     * wire name `generate_image`.
+     *
+     * Why this seat is required rather than nice to have: the shipped generic row
+     * only promotes a tool result to a picture when the tool is literally named
+     * `read_image` **and** its output text matches the `<path>/<type>image</type>/
+     * <content>` envelope. Our tool has a different name, so the shipped path
+     * flattens the whole result to JSON and the user reads a file path instead of
+     * seeing the picture. Registering this key draws the image here.
+     *
+     * `tool.call.images` is deliberately NOT reused: a child slot may be declared
+     * by exactly one entry and a second declaration throws at load. Rendering the
+     * `<img>` directly needs no child slot and no session scope adapter.
+     *
+     * @param props - the owner props: `phase`, `block`, `loadImage`, `openFile`,
+     *   `t`, `cwd`.
+     */
+    function GenerateImageRow(props) {
+      const t = props.t || props.fallbackT
+      const result = props.phase === 'result' ? props.block : null
+      const load = props.loadImage
+      const openFile = props.openFile
+      const [openError, setOpenError] = React.useState(null)
+      const failed = Boolean(result && result.isError)
+      const text = result ? textOf(result.content) : ''
+      // `result` is null while the call is still running. Every other read is
+      // guarded by `result ?` / `result &&`; this one must be too, or the very
+      // first render (phase 'start') throws and the seat is retired.
+      const refs = result === null || failed || load === undefined ? [] : imageRefsOf(result.content)
+      const path =
+        result && result.meta && typeof result.meta.path === 'string' && result.meta.path !== '' ? result.meta.path : ''
+
+      const children = [
+        h(
+          'div',
+          { key: 'head', className: 'dai-genHead' },
+          result === null ? t('image.generating') : failed ? t('image.failed') : t('image.title'),
+        ),
+      ]
+
+      if (refs.length > 0) {
+        children.push(
+          h(
+            'div',
+            { key: 'body', className: 'dai-genBody' },
+            refs.map((ref, index) => h(GeneratedImage, { key: 'image-' + index, attachment: ref, load, t })),
+          ),
+        )
+      } else if (text === '') {
+        const label = result === null ? t('image.generating') : failed ? t('image.failed') : t('image.empty')
+        children.push(
+          h('div', { key: 'body', className: 'dai-genBody' }, h('div', { className: 'dai-img' }, h('div', { className: 'dai-imgState' }, label))),
+        )
+      }
+
+      if (text !== '') {
+        children.push(h('div', { key: 'text', className: failed ? 'dai-genError' : 'dai-genMeta' }, text))
+      }
+      // The path is a fallback for when nothing could be drawn; the openable link
+      // below is the real affordance and is offered whenever the tool named a file.
+      if (path !== '' && refs.length === 0) children.push(h('div', { key: 'path', className: 'dai-genMeta' }, path))
+
+      // "Open file": the owner hands us `openFile`, the same callback the shipped
+      // tool row turns into its summary link. It routes an absolute path through
+      // `dsh-resource://file/session/<sessionId>/<path>` and opens the sidebar
+      // viewer, which knows how to render an image — so the picture is reachable
+      // even while its inline preview is still loading.
+      if (path !== '' && typeof openFile === 'function') {
+        children.push(
+          h(
+            'div',
+            { key: 'links', className: 'dai-genLinks' },
+            h(
+              'button',
+              {
+                type: 'button',
+                className: 'dai-link',
+                onClick: () => {
+                  try {
+                    Promise.resolve(openFile(path)).catch((error) => setOpenError(messageOf(error)))
+                  } catch (error) {
+                    setOpenError(messageOf(error))
+                  }
+                },
+              },
+              t('image.open'),
+            ),
+            openError === null ? null : h('span', { className: 'dai-genError' }, t('image.openFailed', { message: openError })),
+          ),
+        )
+      }
+
+      return h('div', { className: 'dai-gen' }, children)
+    }
+
+    /**
+     * This plugin's own seat in the settings navigation, next to 通用设置.
+     *
+     * `settings.section` is a root-scope list slot: the shell maps every
+     * registration to a nav row (ordering by `order`) and renders the component
+     * into the content column when that row is selected. The component owns its
+     * whole panel — the owner props carry only `close` — which is exactly how the
+     * third-party `bili` and `xmanrui-dsh-im` seats are built. No icon API is
+     * needed: the shell falls back to the settings gear for an unknown id.
+     *
+     * @param props - `t` (translate), `api` (this plugin's settings face),
+     *   `close` (leave the settings dialog).
+     */
+    function SettingsSection(props) {
+      const t = props.t
+      return h('div', { className: 'dai-section' }, [
+        h('div', { key: 'title', className: 'dai-title' }, t('section.title')),
+        h('div', { key: 'desc', className: 'dai-desc' }, t('section.description')),
+        h(ModelControl, { key: 'control', t, api: props.api, layout: 'section' }),
+      ])
+    }
+
+    /**
+     * Plugin body: dictionaries, then the seats. `ctx.slots.inject` waits for
+     * each seat's declaration, so no version check is needed — a host without a
+     * seat simply never runs that registration.
+     * @param ctx - client root context.
+     */
+    function apply(ctx) {
+      ctx.effect(() => ctx.locale.register(NS, { zh, en }), 'dsh-auto-image: dictionaries')
+      const t = ctx.locale.bind(NS)
+      const api = createApi(ctx)
+
+      ctx.slots.inject('tool.call.toolview', () =>
+        ctx.slots.register({ name: 'tool.call.toolview', key: 'generate_image', locale: NS }, (ownerProps) =>
+          h(GenerateImageRow, Object.assign({}, ownerProps || {}, { fallbackT: t })),
+        ),
+      )
+
+      ctx.slots.inject('plugins.row.config', () =>
+        ctx.slots.register({ name: 'plugins.row.config', key: ROW_KEY, locale: NS }, (ownerProps) => {
+          if (ownerProps && ownerProps.view === 'summary') {
+            const current = api.read().model
+            return t('summary', { model: current === '' ? 'image-01' : current })
+          }
+          return h(ModelControl, { t, api, layout: 'page' })
+        }),
+      )
+
+      ctx.slots.inject('settings.section', () =>
+        ctx.slots.register(
+          { name: 'settings.section', id: 'dsh-auto-image', order: 22, label: () => t('nav'), locale: NS },
+          (ownerProps) => h(SettingsSection, Object.assign({}, ownerProps || {}, { t, api })),
+        ),
+      )
+    }
+
+    module.exports.apply = apply
+    /**
+     * Hard dependencies only: the two seats, translation, and the settings face.
+     * `remote.llm` is deliberately absent — it is an optional fallback, read
+     * through `remote()` which tolerates a namespace that was never injected.
+     */
+    module.exports.inject = ['slots', 'locale', 'remote', 'remote.session', 'remote.settings', 'configForms']
+    return module.exports
+  },
+})

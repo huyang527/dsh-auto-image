@@ -1,0 +1,234 @@
+# 自动生图 (dsh-auto-image)
+
+在对话中自动调用图片模型生成图片，并把生成的图片**直接内联显示**在对话里。
+
+## 它做什么
+
+插件向宿主注册两样东西：
+
+1. 一个 `generate_image` 工具 —— 模型在用户要求画图时自行调用；
+2. 一段 system prompt —— 告诉模型「用户要图时就用这个工具，提示词自己写」。
+
+生成的图片会存进 DSH 附件库，同时写一份到磁盘，然后以 `image` 内容块返回，
+由宿主的图片展示插件内联渲染。
+
+## 安装
+
+必须打包成 tarball 再装，**不要**直接把目录交给 plugin_manager（目录方式只会建一个 `link:`
+软链，依赖不会被物化，宿主启动时会报 `failed to import`）。
+
+```powershell
+# 1) 装依赖（宿主在 profile 之外解析 bare 包名时会回到这个源码目录找 node_modules）
+pnpm install
+
+# 2) 打包
+pnpm pack
+# → local-dsh-auto-image-1.4.2.tgz
+```
+
+然后在 DSH 里调 `plugin_manager`：
+
+```
+action: install_bundle
+target: <源码目录>\local-dsh-auto-image-1.4.2.tgz
+```
+
+装完 `node_modules/@local/dsh-auto-image/` 会被物化，条目进入 profile 的
+`dependencies` 与 `dsh.profile.bundles`，宿主即时生效（无需重启）。
+
+> 升级同一版本号时 pnpm 会认为「Already up to date」而不覆盖旧代码：改版本号，
+> 或先 `remove_bundle` 再装。
+
+## 配置
+
+所有字段都在 DSH 的插件设置页里可改（Schemastery `Config`，无需重启即可生效）：
+
+| 字段 | 默认值 | 说明 |
+| --- | --- | --- |
+| `enabled` | `true` | 关掉后不再注册工具与提示词 |
+| `baseURL` | `https://your-endpoint.example/v1` | OpenAI 兼容的图片接口根地址 |
+| `apiKeyEnv` | `IMAGE_API_KEY` | 密钥凭据引用名（见下） |
+| `model` | `image-01` | 图片模型名。`image-01` 返回 URL，`gpt-image-2` 返回 base64 |
+| `size` | `1024x1024` | 传给接口的 `size` |
+| `quality` | 空 | 传给接口的 `quality`（留空则不发送） |
+| `extraParams` | 空 | 额外 JSON，合并进请求体 |
+| `outputDir` | `dsh-auto-image/images` | 磁盘副本目录；绝对路径按原样用，相对路径基于 `DSH_HOME` |
+| `autoInvoke` | `true` | 是否注入自动调用的 system prompt 段落 |
+| `timeoutMs` | `180000` | 请求超时；工具超时自动加 30 秒缓冲 |
+
+### 密钥
+
+`apiKeyEnv` 填的是**凭据引用名**，不是密钥本身。取值顺序：
+
+1. DSH 凭据库 `ctx.credentials.resolve(ref)`（`~/.dsh/.credentials.yaml` 的 `refs:`）；
+2. 回落到同名环境变量 `process.env[ref]`。
+
+默认引用名 `IMAGE_API_KEY`，与 profile 里 `llm-pi-ai` 的 provider-a provider 共用同一个密钥。
+
+### 换模型
+
+`baseURL` + `model` 可指向任意 OpenAI 兼容的 `POST /images/generations` 服务。
+响应体两种形态都支持：
+
+- `data[0].b64_json` （base64 图片，如 `gpt-image-2`）
+- `data[0].url` （图片直链，如 `image-01`）
+
+图片类型靠魔数嗅探（PNG / JPEG / GIF / WebP），不信任接口声明的格式。
+
+### 在界面上选模型
+
+插件带一个**浏览器一半**（`client.js`），它把 `model` 从手填文本变成一个下拉框，
+选项来自**这台机器已经配置好的模型**——就是输入框旁模型选择器用的那份目录
+（`remote.session.modelCatalog()`，按 provider 分组）。除此之外还能手动输入一个
+目录里没有的模型名，所以原有用法不受影响。
+
+两个入口，同一个控件：
+
+| 入口 | 位置 | 说明 |
+| --- | --- | --- |
+| 插件行配置页 | 设置 → 插件 → `@local/dsh-auto-image` 那一行 → **配置** | 通过 `plugins.row.config` 槽位注册，键为 `@local/dsh-auto-image#dsh-auto-image` |
+| 独立设置页 | 设置左侧导航 → 「自动生图」（与「通用设置」同级） | 通过 `settings.section` 槽位注册，`id: 'dsh-auto-image'`、`order: 22` |
+
+`settings.section` 是 root 作用域的 list 槽位：壳层把每个注册映射成一条左侧导航行
+（按 `order` 排序），选中后把组件渲染进右侧内容列，所以这个组件整列自画（owner props
+只有 `{close}`）。图标不需要注册任何 API —— 壳层对未知 id 回落到设置齿轮图标
+（`ui-settings-general/lib/client.js:244-269`）。占用顺序：account -10 / general 0 /
+models 10 / plugins 15 / archived-sessions 18 / agent-presets 20 / xmanrui-dsh-im 21 /
+**dsh-auto-image 22** / market 40 / bili 100。
+
+模型下拉框按 **`provider + id`** 去重，不按 `id` 去重：本 profile 的三个 provider
+（`provider-a` / `provider-b` / `provider-c`）都挂了同名的 `glm-5.3-flash` 与 `deepseek-flash`，
+只按 id 去重会把三分之二的目录静默隐藏 —— 表现就是「新加的 provider 好像从没加上」。
+页面同时订阅 `llm/adapters-updated` / `settings/document-updated` /
+`credentials/record-updated` / `credentials/reference-updated` 与宿主的
+`connection/reset`，provider 拓扑一变就重读目录，不必刷新页面。
+
+### 「web」不等于「另做一个网页」
+
+这是最容易误会的一点。`dsh.client` 里的 `"platform": "web"` 是 DSH 对**渲染那一半**
+的命名（指「跑在浏览器引擎里的普通 JS」），**不是**「网页版」，更不是「跟桌面版并列的
+第二个界面」。桌面版就是它：
+
+1. `@deepseek-ai/dsh-desktop-host` 用 desktop profile 起一个 web 服务，在
+   `http://127.0.0.1:19387` 上跑（`lib/index.js:337` 取
+   `ctx.connection.authenticatedUrl(...)`）；
+2. 它把这个 URL 通过 `process.send({ type: "ready", url, injections })` 交给 Electron；
+3. Electron 主进程 `await view.webContents.loadURL(url.href)`（`lib/main.js:6097`）
+   把这个 URL **加载进自己的窗口**。
+
+所以注册在 `platform: "web"` 这一半里的槽位，渲染出来就是桌面版窗口里的界面 ——
+只有一套 UI，没有第二套。官方自己也按这个前提写代码：`ui-settings-models` 里
+`if (!("dshDesktop" in globalThis))` 才注册登录引导，`dshDesktop` 是 Electron preload
+注入的桥，只用来加**桌面专属**能力（快捷键、自动更新、原生手势）。
+
+这个下拉框只写 `model` 一个字段，其余字段（`baseURL`/`apiKeyEnv`/`size`…）
+仍在插件设置里改。「使用插件默认值」等于清掉用户级取值，回落到 `Config` 默认 `image-01`。
+
+> `plugins.row.config` 正是 DSH 给「包自己的配置」的槽位；注册它之后那一行才会
+> 出现「配置」控件（宿主不会自动渲染 schema 表单，这个槽位只有占用者渲染）。
+> 写入走宿主设置服务（`configForms` / `remote.settings.mutate`），不是插件自建的 HTTP 路由。
+
+> **首次加入客户端一半后需要重启 DSH**：宿主在启动时扫描过本包一次，当时它还没有
+> `dsh.client` 声明，这个「没有」被按包名+解析基址缓存了（`pkgMeta`），热重载不会
+> 让它重新解析。重启后刷新页面即可；此后改 `client.js`（重建 shell 除外）刷新页面就能生效。
+
+客户端这一半不引入任何 `@deepseek-ai/*` 运行时依赖：React 由平台以 `require("react")`
+提供，样式靠 `--dsw-alias-*` 主题 token。它在桌面版窗口里渲染，但代码本身不引用
+Electron 桥（`dshDesktop`），所以同一份代码在纯浏览器打开时也照常工作。
+
+### 改 `client.js` 后怎么生效
+
+profile 里装的是 tarball，`node_modules/@local/dsh-auto-image/client.js` 是 **pnpm 存储区
+的硬链接**（`LinkType: HardLink`），不是符号链接 —— 改源码目录的文件**不会**影响已安装的
+副本。必须重新打包并重装：
+
+```powershell
+cd <源码目录>
+# 1) 改 package.json 的 version（同版本号 pnpm 认为是 no-op）
+pnpm pack
+# 2) 把新 tgz 装回 profile（profile 的 dependencies 里钉的是 tgz 路径，也要一起改）
+pnpm install --dir "$env:DSH_PROFILE_DIR"
+```
+
+装完**刷新页面**即可看到新的 `client.js`（`pkgMeta` 缓存的是这份包有没有 `dsh.client`，
+这个答案不会因换文件而变，所以不必再重启）。只有**第一次**给一个原本没有客户端一半的包
+加上 `dsh.client` 时才需要重启。
+
+## 看图（模型读图）
+
+DSH 里图片有两种来路，插件对两者的处理不一样：
+
+| 图片在哪 | 处理方式 | 为什么 |
+| --- | --- | --- |
+| **用户消息**里（输入框粘贴/拖拽） | 不动，原样发给模型 | 上游认这个位置，实测六个模型路由全对 |
+| **工具结果**里（`generate_image`、内置 `read_image`） | 请求时把图片**搬到工具结果后面的一条 user 消息**里 | 上游会**忽略** `function_call_output` 里嵌套的图，实测 9/9 失败；搬出来 9/9 正确 |
+
+第二种是 **1.4.1** 加的：插件在 `llm/stream` 上挂一个监听器，发现 `role: 'tool'` 的
+内容里有 `image` 块，就把图提取出来、追加一条 `user` 消息（抬头是固定字符串），然后
+短路并重新发一次请求。要点：
+
+- **只改请求副本**，绝不写回会话日志。宿主的 `image/offload` 通道按 `seq + 图片序号`
+  定位原始事件，角色永不改变，所以搬迁只能发生在请求投影层。
+- 空文本的纯图工具结果会保留一句固定说明（不是路径、不是 sha256），保证那条消息自身
+  在协议上仍然可表达。
+- 已经被 offload 的图（`offloaded: true`）不动，留在原处。
+- 没有可搬的图时**原样透传同一个对象**，不制造无意义的副本。
+- 这条路**零额外模型调用、零延迟、全保真** —— 比「叫一个视觉模型转述」严格更好，所以
+  默认走这条；视觉模型转述（下面的 `visionBridge`）只在模型自己声明的模态真的看不到图时
+  才作为兜底。
+
+## 看图兜底（`visionBridge`）
+
+`visionBridge` 会在「模型自己声明不看图」（`inputModalities` 明确不含 `image`）时，注册
+一条影子路由，把图片读成文字再转发给上游。当前 profile 里所有可用文本模型都配置了
+`input: [text, image]`，所以**这条兜底路由注册数为 0**，属于设计使然，不是坏了。
+
+## 输出
+
+工具返回：
+
+```json
+{
+  "prompt": "…",
+  "model": "image-01",
+  "summary": "…",
+  "path": "<DSH_HOME>/dsh-auto-image/images/…",
+  "source": "url" or "b64_json",
+  "image": { "attachmentId": "…", "mediaType": "image/jpeg", "bytes": 12345, "width": 1024, "height": 1024 }
+}
+```
+
+`image` 会被渲染成内联图片块；`path` 是同样的图片在磁盘上的副本。
+
+## 注意
+
+- 工具声明 `isConcurrencySafe: () => false`，同一轮里不会并发调用。
+- 只依赖 `@deepseek-ai/schemastery`（用于原生 `Config`）；工具是手写的 raw `ToolDefinition`，
+  不依赖 `@deepseek-ai/dsh-tools` 的内部 `defineTool`。
+- 内联图片由客户端这一半自己的 `tool.call.toolview`（键 `generate_image`）渲染。
+  不复用宿主的 `tool.call.images`：子槽位只能被一个 entry 声明，第二次声明会在加载时抛错。
+- `tool.call.toolview` 的 owner props 里有 `openFile(path)`，与官方工具行摘要链接走同一条路
+  （`dsh-resource://file/session/<sessionId>/<path>` → 侧边栏资源查看器）。图旁边因此有一个
+  「打开文件」按钮；`openFile` 抛错或被拒时按钮旁显示原因，不会把这一行打崩。
+- `Config` 全部字段标了 `.volatile()`：设置页改完即生效，不重启、不重载。
+- 改了 `client.js` 后**刷新页面**即可；只有替换已安装的 JS 文件才需要重启 DSH。
+- 源码目录必须保留 `node_modules/`（见「安装」）。
+
+## 验收记录
+
+2026-10-03 实测（DSH 0.2.0-rc.2 / desktop profile）：
+
+| 验收项 | 结果 |
+| --- | --- |
+| 插件自动生成图片 | ✅ `generate_image` 出现在宿主工具清单，`fiberPhase: active` |
+| 模型可由用户配置 | ✅ `Config` 经宿主 `listConfigs` 校验为 `status: schema`；默认 `image-01`，`gpt-image-2` 实测可换 |
+| 模型可从界面选择 | ✅ 客户端一半注册 `plugins.row.config`（键 `@local/dsh-auto-image#dsh-auto-image`）与 `settings.section`（id `dsh-auto-image`、order 22，与「通用设置」同级），下拉框数据源为 `remote.session.modelCatalog()`，按 provider+id 去重 |
+| 对话中自动调用 | ✅ 模型按 system prompt 自行调用，无需用户点名工具 |
+| 图片内联显示 | ✅ 返回 `image` 内容块落在 `tool/result` 里，由本插件的 `tool.call.toolview` 渲染成 `<img>`；用户已亲眼确认 |
+| 图片有可打开的链接 | ✅ 1.4.2：行内「打开文件」按钮走 owner prop `openFile(path)` |
+| 工具结果里的图可被模型读懂 | ✅ 1.4.1：请求时搬到相邻 user 消息；实测 3 provider × 3 model × 3 形状 = 9/9 正确（`_probe_move2.mjs`），搬之前同形状 8/9 失败 |
+
+两次端到端实跑：
+
+- `image-01` → `1024x1024 image/jpeg`，`dsh-auto-image/images/generated-2026-10-03T06-04-52-889Z.jpg`
+- `gpt-image-2` → `1254x1254 image/jpeg`，`dsh-auto-image/images/generated-2026-10-03T06-07-12-105Z.jpg`
