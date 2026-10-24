@@ -29,7 +29,7 @@ import { join } from 'node:path'
 import z from '@deepseek-ai/schemastery'
 
 /** Services this plugin needs before `apply` runs. */
-export const inject = ['tools', 'attachments', 'credentials', 'systemPrompt']
+export const inject = ['tools', 'attachments', 'credentials', 'systemPrompt', 'webServer']
 
 /** Plugin configuration, editable from the Settings page while the host runs. */
 export const Config = z.object({
@@ -639,8 +639,19 @@ function installImageRelay(scope, live, face) {
     return picked
   }
 
+  // The settings route reports what the bridge would do; both halves must
+  // observe a provider topology change together.
+  if (face !== undefined) {
+    face.invalidate = () => {
+      visionCache = null
+      visionKey = ''
+      SEES_IMAGES.clear()
+    }
+  }
+
   onEvent(scope, 'llm/adapters-updated', () => {
     SEES_IMAGES.clear()
+    if (face !== undefined && typeof face.invalidate === 'function') face.invalidate()
   })
 
   scope.on(
@@ -927,6 +938,9 @@ function visionRoute(face, live) {
       }
       try {
         const config = live()
+        // A provider topology change must be reflected immediately, not on
+        // the next pick after the memoized cache goes stale.
+        if (typeof face.invalidate === 'function') face.invalidate()
         const routes = await listVisionRoutes(face)
         const configured =
           String(config.visionProvider || '').trim() !== '' || String(config.visionModel || '').trim() !== ''
@@ -1118,10 +1132,12 @@ export function apply(ctx, rawConfig) {
   // the model that reads pictures for the bridge. Loopback fence copied from
   // the dsh-usage family: socket loopback + loopback Host + same-origin
   // browser markers, and proxied requests are never local.
-  if (typeof ctx?.webServer?.register === 'function') {
-    const disposers = [
-      visionRoute,
-    ].map((route) => ctx.webServer.register(route(visionFace, live)))
+  // `webServer` is in this plugin's `inject`, so the registration runs on the
+  // root scope where the exact-route table lives; without it a hot reload can
+  // hand apply a scope without the service, the route never registers, and
+  // every read falls to dsh-client-connection's /api prefix gate (401).
+  {
+    const disposers = [visionRoute].map((route) => ctx.webServer.register(route(visionFace, live)))
     ctx.effect(() => () => {
       for (const dispose of disposers) {
         try {
