@@ -23,14 +23,14 @@ pnpm install
 
 # 2) 打包
 pnpm pack
-# → local-dsh-auto-image-1.4.8.tgz
+# → local-dsh-auto-image-1.5.0.tgz
 ```
 
 然后在 DSH 里调 `plugin_manager`：
 
 ```
 action: install_bundle
-target: <源码目录>\local-dsh-auto-image-1.4.8.tgz
+target: <源码目录>\local-dsh-auto-image-1.5.0.tgz
 ```
 
 装完 `node_modules/@local/dsh-auto-image/` 会被物化，条目进入 profile 的
@@ -211,14 +211,36 @@ DSH 里图片有两种来路，插件对两者的处理不一样：
 - 已经被 offload 的图（`offloaded: true`）不动，留在原处。
 - 没有可搬的图时**原样透传同一个对象**，不制造无意义的副本。
 - 这条路**零额外模型调用、零延迟、全保真** —— 比「叫一个视觉模型转述」严格更好，所以
-  默认走这条；视觉模型转述（下面的 `visionBridge`）只在模型自己声明的模态真的看不到图时
-  才作为兜底。
+  模型自己能看到图时默认走这条。
+- **前提是模型真的能看到图**（`inputModalities` 含 `image`）。声明看不到图的模型走下面
+  的兜底。
 
 ## 看图兜底（`visionBridge`）
 
-`visionBridge` 会在「模型自己声明不看图」（`inputModalities` 明确不含 `image`）时，注册
-一条影子路由，把图片读成文字再转发给上游。当前 profile 里所有可用文本模型都配置了
-`input: [text, image]`，所以**这条兜底路由注册数为 0**，属于设计使然，不是坏了。
+模型自己声明不看图时（`inputModalities` 明确不含 `image`），图根本到不了它手里：宿主会
+把每个图片块改写成一句 `` [image omitted because this model accepts text only; …] ``，
+所以改提示词没用。`visionBridge`（默认开）因此在 **`llm/stream` 上做请求投影**：先把每个
+图片块交给一个真正能看图的模型描述成文字，再**用你原本选的那个 provider 和模型**重新发
+一次请求。
+
+- **不注册任何 adapter 路由**。选择器列出的是 adapter 表里的路由，所以注册会让界面多出
+  一批需要你手动去选的「模型名 (看图)」孪生项 —— 这条路径刻意避开了它：**你选什么就跑
+  什么**。
+- 模型声明能看图时**不**做转述（零开销）；想看图的工具结果仍然走上面的搬迁。
+- 每次请求最多转述 `bridgeMaxImages` 张（默认 4），同一张图只读一次。
+- 失败一律折叠成固定句子（不写路径、不写 sha256、不写错误原文），避免污染提示词缓存、
+  也避免诱导模型自己去翻文件。
+- `bridgeModels` 是给「配置里声明了 `input: [text, image]`、实际却读不了图」的模型用的
+  逃生口：按 id 点名后强制走转述。
+- 全部关掉：`visionBridge: false`。此时纯文本模型下的图片仍然会被搬迁，但会由宿主改写成
+  上面那句 stub。
+
+> 入站拦截已由插件自己放开：加载时会把宿主的 `llm.resolveModelInfo` 包一层，给所有
+> 「开了 `visionBridge` 且确实存在可用看图路由」情况下的纯文本模型补上 `image` 输入
+> 声明，所以往输入框里粘图不会再被 `` session/attachment-invalid `` 拒掉。实际发出去的
+> 请求不受影响（dsh-llm 内部走自己的解析路径），转述也照旧按真实能力判定。若
+> `visionBridge: false`、或找不到任何能看图的路由，则不再伪装，宿主的诚实报错照常
+> 出现；「声明能看图但实际读不了」的模型仍可用 `bridgeModels` 点名强制转述。
 
 ## 输出
 
@@ -284,6 +306,8 @@ DSH 里图片有两种来路，插件对两者的处理不一样：
 | 图片有可打开的链接 | ✅ 1.4.2：行内「打开文件」按钮走 owner prop `openFile(path)` |
 | 不再出现「图片无法预览」 | ✅ 1.4.8：模型曾把保存路径写成 `![猫狗打架](C:\...\.dsh\...jpg)`，CommonMark 吃掉 `\.` 转义后路径变成 `C:\Users\Administrator.dsh\...`，`/api/file` 404，宿主画灰字占位。1.4.8 让工具结果文本输出正斜杠路径并在 system prompt 禁止 `![](...)`；`_probe_mdpath.mjs` 实测 61/61：11 个真实文件的原生反斜杠路径全 404、正斜杠路径全 200 且字节一致 |
 | 工具结果里的图可被模型读懂 | ✅ 1.4.1：请求时搬到相邻 user 消息；实测 3 provider × 3 model × 3 形状 = 9/9 正确，搬之前同形状 8/9 失败（对照组） |
+| 模型选择器里不出现插件自己的路由 | ✅ 1.4.9：看图不再注册 adapter 路由，改在 `llm/stream` 里做请求投影，所以 `modelCatalog()` 里没有「模型名 (看图)」孪生项；离线 `_bridge_test.mjs` 把 `llm.registerAdapter()` 换成抛异常，**45/45** 断言通过，证明全程零注册 |
+| 纯文本模型下粘图不再被入站拒绝 | ✅ 1.5.0：宿主入站闸门（`session/attachment-invalid`，横幅「当前模型不支持图片，请切换支持图片的模型」）调的是**公开** `llm.resolveModelInfo`，而 dsh-llm 内部派单走 `resolveModelInfoFor`，二者可分开。插件加载时把公开方法包一层：`visionBridge` 开且确有可用看图路由时给纯文本模型的 `inputModalities` 补 `image`，闸门放行；转述判定用加载前捕获的原方法，仍按真实能力转述。`visionBridge: false` 或无看图路由时不伪装，横幅照常 |
 
 两次端到端实跑：
 

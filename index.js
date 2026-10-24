@@ -92,7 +92,7 @@ export const Config = z.object({
   visionBridge: z
     .boolean()
     .description(
-      'Let a model that cannot see pictures still answer about them: each such model is offered again as a " (看图)" route that has the picture described by a vision model first.',
+      'Let a model that cannot see pictures still answer about them: every picture in the request is described by a vision model first, and the description is sent to the model you selected.',
     )
     .default(true)
     .volatile(),
@@ -106,9 +106,11 @@ export const Config = z.object({
     .description('Provider of visionModel. Empty searches every provider for it.')
     .default('')
     .volatile(),
-  bridgeExclude: z
+  bridgeModels: z
     .string()
-    .description('Comma-separated model ids the bridge must not wrap.')
+    .description(
+      'Extra model ids to convert for, comma-separated, for a model that already declares image input but cannot really read one.',
+    )
     .default('')
     .volatile(),
   visionTimeoutMs: z
@@ -278,13 +280,19 @@ async function readImagePayload(item, signal) {
 /* ------------------------------------------------------------------ *
  * Reading pictures with a model that cannot see
  *
- * DSH itself refuses a prompt carrying a picture when the selected model
- * does not declare `image` input (`session/attachment-invalid`), and an
- * adapter that declares `image` it cannot serve is refused by the provider.
- * So a model that cannot see needs a *second route* that declares `image`
- * and converts every picture to text before the real model is called:
- * `registerAdapter` owns that route, and because the composer lists every
- * registered route, "model (看图)" becomes selectable in the picker.
+ * A request can carry `{ type: 'image', attachment }` blocks while the
+ * selected model declares no `image` input — a tool result does this without
+ * ever passing the composer's own check. DSH answers that by rewriting every
+ * picture into a stub (`[image omitted because this model accepts text
+ * only; ...]`), so the model never learns what the picture showed.
+ *
+ * The fix runs inside the `llm/stream` waterfall, ahead of the adapter: each
+ * picture is handed to a vision model and the request is re-issued to the
+ * *same* provider and model with text in its place. Nothing is registered
+ * with the adapter table, which is the whole point — the model picker lists
+ * registered routes, so a route would surface as a selectable
+ * "model (看图)" twin the user has to pick by hand. What the user selects is
+ * exactly what runs.
  *
  * The conversion runs a side call through `ctx.llm.stream` against a model
  * that really does accept images. Two rules are load-bearing:
@@ -296,19 +304,7 @@ async function readImagePayload(item, signal) {
  *     cache or invite the model to read the file itself.
  * ------------------------------------------------------------------ */
 
-const BRIDGE_SUFFIX = ' (看图)'
 const BRIDGE_MARK = 'dsh-auto-image bridge:'
-
-/**
- * Model ids that are picture *generators*, not readers.
- *
- * A generation model such as `image-01` or `gpt-image-2` is configured with no
- * `input:` array, so DSH treats it as text-only and the bridge would happily
- * offer a " (看图)" twin that cannot describe anything — the upstream answers
- * `not supported on the Chat Completions endpoint`. The configured generation
- * model is excluded by name; this pattern catches its siblings.
- */
-const BRIDGE_GENERATOR = /(^|[-_/])(image|img|dall[-_]?e|flux|sdxl|stable[-_]?diffusion|seedream|kolors)([-_/]|$)/i
 
 const BRIDGE_PLACEHOLDER = {
   store: '[A pasted picture could not be read: the attachment store did not return it. Tell the user this one picture is unavailable.]',
@@ -368,6 +364,12 @@ async function describeImage(ctx, vision, ref, stored, mediaType, signal) {
     ],
     signal,
   }
+
+  // Marked as our own, so the relay passes it straight through. The vision
+  // model is chosen precisely because it declares image input, so there is
+  // nothing to convert — and without this a profile that also lists the vision
+  // model in `bridgeModels` would convert the converting call for ever.
+  RELOCATED.add(request)
 
   let text = ''
   let failure = ''
@@ -465,239 +467,6 @@ async function readOne(ctx, vision, ref, signal) {
   }
 }
 
-/**
- * Install the bridge. One wrapper route per provider that has at least one
- * model worth wrapping; every route is withdrawn with this effect.
- *
- * Registration is deferred to a macrotask because the outer context does not
- * necessarily hold `llm` yet while the bundle is still loading, and the
- * routes are re-checked whenever the adapter table changes.
- */
-function installVisionBridge(ctx, live) {
-  let disposed = false
-  const routes = new Map()
-  let scanning = false
-  let pending = false
-
-  const forget = () => {
-    for (const entry of routes.values()) {
-      try {
-        entry.registration()
-      } catch {
-        /* the registration was already torn down */
-      }
-    }
-    routes.clear()
-  }
-
-  const scan = async () => {
-    if (disposed) return
-    if (scanning) {
-      pending = true
-      return
-    }
-    scanning = true
-    try {
-      const llm = ctx.get('llm')
-      if (llm === undefined || typeof llm.registerAdapter !== 'function' || typeof llm.stream !== 'function') return
-      const config = live()
-      if (config.visionBridge === false) {
-        forget()
-        return
-      }
-      const vision = await pickVision(llm, config)
-      if (vision === undefined) {
-        forget()
-        return
-      }
-      const excluded = new Set(
-        String(config.bridgeExclude || '')
-          .split(',')
-          .map((entry) => entry.trim())
-          .filter((entry) => entry !== ''),
-      )
-      // The configured generation model is never a reader: a text-only image
-      // model (image-01, gpt-image-2) declares `text` and would otherwise gain
-      // a twin route that cannot describe anything.
-      const generation = String(config.model || '').trim()
-      if (generation !== '') excluded.add(generation)
-      const convert = makeConverter(ctx, vision, Math.max(1, Math.round(config.bridgeMaxImages) || 4))
-      const providers = llm.listProviders()
-      const wanted = new Set()
-      for (const provider of providers) {
-        if (typeof provider?.id !== 'string' || provider.id === '' || provider.id.startsWith('dsh-auto-image-')) continue
-        const wrap = await wrapCandidates(llm, provider.id, excluded)
-        if (wrap.length > 0) wanted.add(provider.id)
-      }
-
-      // Drop routes whose provider lost every wrap-able model.
-      for (const [upstream, entry] of [...routes.entries()]) {
-        if (wanted.has(upstream)) continue
-        try {
-          entry.registration()
-        } catch {
-          /* already gone */
-        }
-        routes.delete(upstream)
-      }
-
-      for (const upstream of wanted) {
-        if (routes.has(upstream)) continue
-        const routeId = `dsh-auto-image-${Buffer.from(upstream, 'utf8').toString('hex')}`
-        try {
-          routes.set(upstream, registerBridgeRoute(ctx, llm, upstream, routeId, convert, excluded))
-        } catch {
-          /* a duplicate route (hot reload residue) must not stop the others */
-        }
-      }
-    } finally {
-      scanning = false
-      if (pending) {
-        pending = false
-        setTimeout(() => {
-          void scan()
-        }, 0)
-      }
-    }
-  }
-
-  const onUpdated = () => {
-    setTimeout(() => {
-      void scan()
-    }, 0)
-  }
-
-  ctx.effect(() => {
-    ctx.on('llm/adapters-updated', onUpdated)
-    setTimeout(() => {
-      void scan()
-    }, 0)
-    return () => {
-      disposed = true
-      forget()
-    }
-  }, 'dsh-auto-image: vision bridge')
-}
-
-/** Wrap-able = the model does not already declare that it accepts pictures. */
-async function wrapCandidates(llm, upstream, excluded) {
-  const answer = []
-  let models
-  try {
-    models = await llm.listModels(upstream)
-  } catch {
-    return answer
-  }
-  for (const model of Array.isArray(models) ? models : []) {
-    if (typeof model?.id !== 'string' || model.id === '' || excluded.has(model.id)) continue
-    if (BRIDGE_GENERATOR.test(model.id)) continue
-    let info
-    try {
-      info = await llm.resolveModelInfo(upstream, model.id)
-    } catch {
-      continue
-    }
-    if (Array.isArray(info?.inputModalities) && info.inputModalities.includes('image')) continue
-    answer.push({ id: model.id, name: model.name ?? model.id, description: info?.description ?? model.description })
-  }
-  return answer
-}
-
-/** Register the wrapper route for one provider. */
-function registerBridgeRoute(ctx, llm, upstream, routeId, convert, excluded) {
-  const label = (name) => `${name}${BRIDGE_SUFFIX}`
-
-  const registration = llm.registerAdapter([routeId], {
-    providerInfo(provider) {
-      return { id: provider, name: label(upstream) }
-    },
-    providerRetryPolicy() {
-      try {
-        return typeof llm.providerRetryPolicy === 'function' ? llm.providerRetryPolicy(upstream) : undefined
-      } catch {
-        return undefined
-      }
-    },
-    imageRequestPricing() {
-      return undefined
-    },
-    async listModels() {
-      const models = await wrapCandidates(llm, upstream, excluded)
-      return models.map((model) => ({
-        provider: routeId,
-        id: model.id,
-        name: label(model.name),
-        ...(model.description === undefined ? {} : { description: model.description }),
-        // Declared, not verified: the route exists precisely because the text
-        // model cannot take a picture, and the conversion happens in `stream`.
-        inputModalities: ['text', 'image'],
-      }))
-    },
-    async resolveModel(_provider, model) {
-      const info = await llm.resolveModelInfo(upstream, model)
-      if (Array.isArray(info?.inputModalities) && info.inputModalities.includes('image')) {
-        // Already multimodal: this route must not claim it, or the request would
-        // be converted needlessly and the picker would show a pointless twin.
-        throw new Error(`model "${model}" already accepts images and is not bridged by dsh-auto-image`)
-      }
-      return {
-        ...info,
-        provider: routeId,
-        id: model,
-        name: label(info?.name ?? model),
-        inputModalities: ['text', 'image'],
-      }
-    },
-    async prepareCall(provider, model, signal) {
-      return { model: await this.resolveModel(provider, model, signal), stream: (options) => this.stream(options) }
-    },
-    // NOT `async`: the host dispatches with `stream(options)[Symbol.asyncIterator]()`,
-    // so a Promise-wrapped generator would be rejected as "not async iterable".
-    stream(options) {
-      return (async function* bridgeStream() {
-        const original = Array.isArray(options?.messages) ? options.messages : []
-        // An assistant turn carries `replayState`, and DSH drops it the moment
-        // the provider belongs to a different adapter than the one that logged
-        // it — so this route's own turns are handed back to the upstream first.
-        const restored = restoreAssistantSource(original, routeId, upstream)
-        let messages = restored
-        let info
-        try {
-          info = await llm.resolveModelInfo(upstream, options.model)
-        } catch {
-          info = undefined
-        }
-        const sees = Array.isArray(info?.inputModalities) && info.inputModalities.includes('image')
-        if (!sees) {
-          try {
-            messages = await convert(restored, options?.signal)
-          } catch {
-            messages = restored
-          }
-        }
-        yield* llm.stream({ ...options, provider: upstream, messages })
-      })()
-    },
-  })
-
-  return { registration, routeId }
-}
-
-/** Hand assistant turns this route claims back to the provider that made them. */
-function restoreAssistantSource(messages, routeId, upstream) {
-  let touched = false
-  const out = []
-  for (const message of messages) {
-    const source = message?.source
-    if (message?.role === 'assistant' && source?.kind === 'model' && source.provider === routeId) {
-      touched = true
-      out.push({ ...message, source: { ...source, provider: upstream } })
-      continue
-    }
-    out.push(message)
-  }
-  return touched ? out : messages
-}
 
 /* ------------------------------------------------------------------ *
  * Pictures a tool handed back
@@ -772,38 +541,234 @@ function moveToolImages(messages) {
 }
 
 /**
- * Re-issue a request whose tool results carried pictures.
+ * Whether one exact route accepts pictures, remembered per provider+model.
+ *
+ * `resolveModelInfo` is asynchronous and a `llm/stream` listener must hand the
+ * host a stream synchronously, so the answer is cached and refreshed whenever
+ * the adapter table changes.
+ */
+const SEES_IMAGES = new Map()
+
+/** Marks a `resolveModelInfo` this plugin already wrapped (idempotent install). */
+const ADMISSION_MARK = Symbol.for('dsh-auto-image:admission-patch')
+
+/**
+ * `resolve` is the pristine resolver captured before the admission patch
+ * wraps the public method, so the relay keeps deciding with the REAL
+ * modalities of a route even while callers outside are told "image is fine".
+ */
+async function modelSeesImages(llm, provider, model, resolve) {
+  const key = `${String(provider)}\u0000${String(model)}`
+  if (SEES_IMAGES.has(key)) return SEES_IMAGES.get(key)
+  let sees = false
+  try {
+    const lookup =
+      typeof resolve === 'function' ? resolve : (p, m, s) => llm.resolveModelInfo(p, m, s)
+    const info = await lookup(provider, model)
+    sees = Array.isArray(info?.inputModalities) && info.inputModalities.includes('image')
+  } catch {
+    // An unresolvable route is treated as unable to see: converting is the
+    // harmless direction, a stub in the transcript is not.
+    sees = false
+  }
+  SEES_IMAGES.set(key, sees)
+  return sees
+}
+
+/** Model ids this profile is told to convert for even though they claim to see. */
+function forcedModels(config) {
+  return new Set(
+    String(config.bridgeModels || '')
+      .split(',')
+      .map((entry) => entry.trim())
+      .filter((entry) => entry !== ''),
+  )
+}
+
+/** Does any message in this request still carry a readable picture? */
+function carriesPicture(messages) {
+  if (!Array.isArray(messages)) return false
+  return messages.some(
+    (message) =>
+      Array.isArray(message?.content) &&
+      message.content.some((block) => block?.type === 'image' && block.offloaded !== true),
+  )
+}
+
+/**
+ * Re-issue a request so the selected model receives what the pictures showed.
  *
  * A `llm/stream` listener cannot replace the dispatched request — the adapter
  * dispatch is already bound to the original argument when the prepared call
  * exists — so the only working move is to short-circuit and dispatch a new
  * request of our own. The two host invariant plugins are registered with
  * `prepend`, so they still see the untouched original first; the re-issued
- * request carries no agent-loop marker, which is exactly why the loop's
- * own reconstruction invariant lets it through.
+ * request carries no agent-loop marker, which is exactly why the loop's own
+ * reconstruction invariant lets it through.
+ *
+ * The listener returns an async generator synchronously, because modality
+ * lookup and the vision call are both asynchronous while the host expects a
+ * stream back immediately. `next()` is delegated to from inside the generator
+ * when nothing needs doing.
  */
-function installToolImageRelay(scope) {
+function installImageRelay(scope, live) {
+  const llm = scope.get('llm')
+  // The pristine resolver, captured before any patching: the relay and the
+  // vision picker keep deciding with the REAL modalities of a route.
+  const resolve =
+    typeof llm?.resolveModelInfo === 'function'
+      ? llm.resolveModelInfo.bind(llm)
+      : undefined
+
+  let visionCache = null
+  let visionKey = ''
+
+  const chooseVision = async (config) => {
+    const key = `${config.visionProvider || ''}\u0000${config.visionModel || ''}`
+    if (visionCache !== null && visionKey === key) return visionCache
+    const picked = await pickVision(llm, config, resolve)
+    visionCache = picked
+    visionKey = key
+    return picked
+  }
+
+  onEvent(scope, 'llm/adapters-updated', () => {
+    SEES_IMAGES.clear()
+  })
+
   scope.on(
     'llm/stream',
-    (options, next) => {
-      if (options === null || typeof options !== 'object') return next()
-      if (RELOCATED.has(options)) return next()
-      const messages = moveToolImages(options.messages)
-      if (messages === null) return next()
-      const llm = scope.get('llm')
-      if (llm === undefined || typeof llm.stream !== 'function') return next()
-      const request = { ...options, messages }
-      RELOCATED.add(request)
-      return llm.stream(request)
-    },
+    (options, next) =>
+      (async function* imageRelay() {
+        if (options === null || typeof options !== 'object' || RELOCATED.has(options)) {
+          return yield* next()
+        }
+        if (typeof llm?.stream !== 'function' || !carriesPicture(options.messages)) {
+          return yield* next()
+        }
+        const config = live()
+        const sees = await modelSeesImages(llm, options.provider, options.model, resolve)
+        const forced = forcedModels(config).has(options.model)
+
+        // A model that genuinely sees pictures keeps them; only the pictures
+        // inside a tool result have to be lifted out, because the upstreams
+        // behind this profile ignore an image nested there.
+        if (sees && !forced) {
+          const relocated = moveToolImages(options.messages)
+          if (relocated === null) return yield* next()
+          const request = { ...options, messages: relocated }
+          RELOCATED.add(request)
+          return yield* llm.stream(request)
+        }
+
+        // Bridge off: still lift tool pictures, so the request stays
+        // representable, but never spend a vision call.
+        if (config.visionBridge === false) {
+          const relocated = moveToolImages(options.messages)
+          if (relocated === null) return yield* next()
+          const request = { ...options, messages: relocated }
+          RELOCATED.add(request)
+          return yield* llm.stream(request)
+        }
+
+        const vision = await chooseVision(config)
+        if (vision === undefined) {
+          const relocated = moveToolImages(options.messages)
+          if (relocated === null) return yield* next()
+          const request = { ...options, messages: relocated }
+          RELOCATED.add(request)
+          return yield* llm.stream(request)
+        }
+
+        const convert = makeConverter(
+          scope,
+          vision,
+          Math.max(1, Math.round(config.bridgeMaxImages) || 4),
+        )
+        let messages
+        try {
+          messages = await convert(options.messages, options.signal)
+        } catch {
+          return yield* next()
+        }
+        const request = { ...options, messages }
+        RELOCATED.add(request)
+        return yield* llm.stream(request)
+      })(),
     { global: true },
   )
+
+  // Admit pictures for text-only routes BEFORE the host gate can refuse them.
+  installAdmissionPatch(llm, live, resolve, chooseVision)
 }
+/** `scope.on` with the event name bound, tolerating a scope without the service. */
+function onEvent(scope, name, handler) {
+  try {
+    scope.on(name, handler)
+  } catch {
+    /* the event service is absent: the cache simply never refreshes */
+  }
+}
+
+/**
+ * Admission patch: tell the host a text-only route accepts pictures while the
+ * bridge can actually read them.
+ *
+ * The host refuses a prompt carrying pictures BEFORE dispatch — its gate calls
+ * the PUBLIC `llm.resolveModelInfo` and throws when `inputModalities` lacks
+ * 'image' (session prompt, subagent spawn, `read_image`, ACP image content),
+ * so the relay alone never got the chance to convert. Wrapping the public
+ * method to append 'image' lets those pictures through; the actual request
+ * building inside dsh-llm uses its own internal resolver, so the dispatched
+ * call is untouched. The relay keeps using the pristine resolver captured in
+ * `installImageRelay`, so it still knows the route really cannot see and
+ * converts the pictures before dispatch.
+ *
+ * Faking stops whenever the bridge could not work anyway: `visionBridge`
+ * turned off, or no vision route exists — then the host's honest banner is
+ * the truthful answer, and `bridgeModels` remains the escape hatch that both
+ * admits AND forces conversion for routes that claim image input but cannot
+ * read pictures.
+ */
+function installAdmissionPatch(llm, live, resolve, chooseVision) {
+  if (typeof llm?.resolveModelInfo !== 'function') return
+  if (llm.resolveModelInfo[ADMISSION_MARK] === true) return
+  const real = resolve ?? llm.resolveModelInfo.bind(llm)
+
+  const patched = async function resolveModelInfo(provider, model, signal) {
+    const info = await real(provider, model, signal)
+    const modalities = Array.isArray(info?.inputModalities) ? info.inputModalities : undefined
+    if (modalities === undefined || modalities.includes('image')) return info
+    try {
+      const config = live()
+      if (config.visionBridge === false) return info
+      if (String(config.visionProvider || '').trim() === '') {
+        // Only auto-admit when a genuinely capable vision route exists; with
+        // an explicit visionProvider/visionModel configured, trust the user.
+        const vision = await chooseVision(config)
+        if (vision === undefined) return info
+      }
+    } catch {
+      return info
+    }
+    return { ...info, inputModalities: [...modalities, 'image'] }
+  }
+  try {
+    Object.defineProperty(patched, ADMISSION_MARK, { value: true })
+  } catch {
+    /* idempotence marker is best effort */
+  }
+  llm.resolveModelInfo = patched
+}
+
 /**
  * Choose the model that reads pictures: the configured one, else the first
  * model anywhere that declares it accepts images.
+ *
+ * `resolve` is the pristine `resolveModelInfo` captured before the admission
+ * patch, so a vision model is only ever picked on its REAL capabilities.
  */
-async function pickVision(llm, config) {
+async function pickVision(llm, config, resolve) {
   const wantedProvider = String(config.visionProvider || '').trim()
   const wantedModel = String(config.visionModel || '').trim()
   const candidates = []
@@ -814,7 +779,7 @@ async function pickVision(llm, config) {
     return undefined
   }
   for (const provider of Array.isArray(providers) ? providers : []) {
-    if (typeof provider?.id !== 'string' || provider.id === '' || provider.id.startsWith('dsh-auto-image-')) continue
+    if (typeof provider?.id !== 'string' || provider.id === '') continue
     if (wantedProvider !== '' && provider.id !== wantedProvider) continue
     let models
     try {
@@ -826,7 +791,7 @@ async function pickVision(llm, config) {
       if (typeof model?.id !== 'string' || model.id === '') continue
       let info
       try {
-        info = await llm.resolveModelInfo(provider.id, model.id)
+        info = await resolve(provider.id, model.id)
       } catch {
         continue
       }
@@ -998,7 +963,6 @@ export function apply(ctx, rawConfig) {
   // plugin's own `inject`: they are mounted on a sub-scope so a profile without
   // `llm` simply gets neither instead of a failed load.
   ctx.inject(['llm'], (scope) => {
-    installToolImageRelay(scope)
-    installVisionBridge(scope, live)
+    installImageRelay(scope, live)
   })
 }
