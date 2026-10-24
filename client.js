@@ -111,6 +111,19 @@ window.__ModuleLoader__.load({
       'field.saved': '已保存',
       'field.saveFailed': '保存失败：{message}',
       'summary': '生图模型：{model}',
+      'vision.title': '识图模型',
+      'vision.description':
+        '不识图的模型收到图片时，由这个模型先读图转述。默认自动选择第一个支持图片输入的模型；也可以在这里固定一个全模态模型。',
+      'vision.auto': '自动选择（推荐）',
+      'vision.autoPicked': '自动选中：{model}',
+      'vision.autoEmpty': '没有可自动选择的识图模型；可手动指定一个',
+      'vision.off': '识图桥接已关闭',
+      'vision.noRoute': '未配置任何识图路由，图片将被拒收',
+      'vision.unlisted': '当前值：{provider} / {model}（不在识图路由列表中）',
+      'vision.loading': '正在读取识图路由…',
+      'vision.error': '识图路由读取失败：{message}',
+      'vision.saved': '识图模型已保存',
+      'vision.saveFailed': '保存失败：{message}',
       'image.title': '生成的图片',
       'image.generating': '正在生成图片…',
       'image.loading': '正在载入图片…',
@@ -143,6 +156,19 @@ window.__ModuleLoader__.load({
       'field.saved': 'Saved',
       'field.saveFailed': 'Save failed: {message}',
       'summary': 'Image model: {model}',
+      'vision.title': 'Vision model',
+      'vision.description':
+        'When a model that cannot see pictures receives one, this model reads it first and passes on the description. The first image-capable model is picked automatically; you can pin any omni-modal model here.',
+      'vision.auto': 'Automatic (recommended)',
+      'vision.autoPicked': 'Auto-picked: {model}',
+      'vision.autoEmpty': 'No image-capable model found for auto-pick; pick one manually',
+      'vision.off': 'Vision bridge is off',
+      'vision.noRoute': 'No vision route configured; pictures will be refused',
+      'vision.unlisted': 'Current value: {provider} / {model} (not in the vision route list)',
+      'vision.loading': 'Reading the vision routes…',
+      'vision.error': 'Failed to read vision routes: {message}',
+      'vision.saved': 'Vision model saved',
+      'vision.saveFailed': 'Save failed: {message}',
       'image.title': 'Generated image',
       'image.generating': 'Generating the image…',
       'image.loading': 'Loading the image…',
@@ -210,13 +236,19 @@ window.__ModuleLoader__.load({
       /** The fields this page needs, or empty when the mirror has no value yet. */
       function read() {
         const snap = snapshot()
-        if (snap === undefined) return { model: '', baseURL: '', apiKeyEnv: '', status: 'unavailable' }
+        if (snap === undefined) {
+          return { model: '', baseURL: '', apiKeyEnv: '', visionProvider: '', visionModel: '', status: 'unavailable' }
+        }
         const value = snap.value
-        if (value === null || typeof value !== 'object') return { model: '', baseURL: '', apiKeyEnv: '', status: snap.status }
+        if (value === null || typeof value !== 'object') {
+          return { model: '', baseURL: '', apiKeyEnv: '', visionProvider: '', visionModel: '', status: snap.status }
+        }
         return {
           model: typeof value.model === 'string' ? value.model : '',
           baseURL: typeof value.baseURL === 'string' ? value.baseURL : '',
           apiKeyEnv: typeof value.apiKeyEnv === 'string' ? value.apiKeyEnv : '',
+          visionProvider: typeof value.visionProvider === 'string' ? value.visionProvider : '',
+          visionModel: typeof value.visionModel === 'string' ? value.visionModel : '',
           status: snap.status,
         }
       }
@@ -499,7 +531,211 @@ window.__ModuleLoader__.load({
         }
       }
 
-      return { read, subscribe, writeSelection, loadModels, onCatalogChanged }
+      return { read, subscribe, writeSelection, writeVisionSelection, loadModels, loadVisionStory, onCatalogChanged }
+    }
+
+    /**
+     * The bridge's model story, straight from the host route this plugin
+     * registers (`GET api/dsh-auto-image/vision`). The host answers with the
+     * REAL modalities — the admission patch never touches this read — so the
+     * dropdown and the bridge can never disagree about what "vision model"
+     * means. Document-relative, mirroring how the usage family routes are
+     * addressed (the GUI is served with `<base href="./">`).
+     * @returns a promise of `{ ok, current, configured, auto, visionBridge,
+     *   routes }`, or `{ ok:false }` when the route is unreachable.
+     */
+    async function loadVisionStory() {
+      try {
+        const response = await fetch('api/dsh-auto-image/vision', {
+          signal: AbortSignal.timeout(20_000),
+        })
+        if (!response.ok) return { ok: false, message: 'HTTP ' + response.status }
+        const body = await response.json()
+        if (body === null || typeof body !== 'object' || body.ok !== true) {
+          return { ok: false, message: 'route refused' }
+        }
+        return body
+      } catch (error) {
+        return { ok: false, message: messageOf(error) }
+      }
+    }
+
+    /** Write visionProvider + visionModel together through the shared form. */
+    function writeVisionSelection(entry) {
+      if (entry === undefined) {
+        return writeOps([
+          { op: 'unset', path: ['visionProvider'] },
+          { op: 'unset', path: ['visionModel'] },
+        ])
+      }
+      return writeOps([
+        { op: 'set', path: ['visionProvider'], value: entry.provider },
+        { op: 'set', path: ['visionModel'], value: entry.model },
+      ])
+    }
+
+    /**
+     * The vision-model selector: reads the host's honest vision-route
+     * directory, shows which route the bridge would use RIGHT NOW (auto or
+     * pinned), and writes an explicit pick through the same shared settings
+     * form the image-model control uses.
+     *
+     * @param props - `t` (translate), `api` (this plugin's settings face).
+     */
+    function VisionControl(props) {
+      const t = props.t
+      const api = props.api
+      const [story, setStory] = React.useState(undefined)
+      const [busy, setBusy] = React.useState(false)
+      const [notice, setNotice] = React.useState(undefined)
+
+      // Re-read on mount and whenever the settings mirror changes (a pick
+      // just written rewrites visionProvider/visionModel, and the story must
+      // follow), plus the same catalog-invalidations the model control uses.
+      React.useEffect(() => {
+        let alive = true
+        const reload = () => {
+          api
+            .loadVisionStory()
+            .then((next) => {
+              if (alive) setStory(next)
+            })
+            .catch(() => {
+              /* the initial undefined state renders the loading row */
+            })
+        }
+        reload()
+        const off = api.subscribe(reload)
+        const offCatalog =
+          typeof api.onCatalogChanged === 'function' ? api.onCatalogChanged(reload) : () => {}
+        return () => {
+          alive = false
+          if (typeof off === 'function') off()
+          if (typeof offCatalog === 'function') offCatalog()
+        }
+      }, [api])
+
+      // The pinned value, from the live settings mirror.
+      const initial = api.read()
+      const pinnedProvider = initial.visionProvider === undefined ? '' : String(initial.visionProvider)
+      const pinnedModel = initial.visionModel === undefined ? '' : String(initial.visionModel)
+
+      // The story may not have arrived yet; render states degrade gracefully.
+      const routes = story !== undefined && Array.isArray(story.routes) ? story.routes : []
+      const current = story !== undefined && story.current !== null && typeof story.current === 'object' ? story.current : null
+      const configured = story !== undefined && story.configured === true
+      const bridgeOn = story === undefined || story.visionBridge !== false
+
+      const commit = (entry) => {
+        setBusy(true)
+        setNotice(undefined)
+        api
+          .writeVisionSelection(entry)
+          .then((result) => {
+            if (result.ok) setNotice({ kind: 'ok', text: t('vision.saved') })
+            else setNotice({ kind: 'error', text: t('vision.saveFailed', { message: result.message }) })
+          })
+          .catch((error) => setNotice({ kind: 'error', text: t('vision.saveFailed', { message: messageOf(error) }) }))
+          .then(() => setBusy(false))
+      }
+
+      const keyOf = (entry) => (entry.provider || '') + '\u0000' + entry.model
+      const pinnedKey = pinnedProvider === '' && pinnedModel === '' ? '' : pinnedProvider + '\u0000' + pinnedModel
+      const routeKeyOf = (key) => {
+        if (key === '') return undefined
+        return routes.find((entry) => keyOf(entry) === key)
+      }
+
+      // The value shown in the dropdown: the pinned route when one is set
+      // (even when it is not in the honest list — the host trusts the user's
+      // explicit config), else the automatic seat.
+      const shownKey =
+        pinnedKey !== '' && routes.some((entry) => keyOf(entry) === pinnedKey)
+          ? pinnedKey
+          : pinnedKey !== ''
+            ? '__unlisted__'
+            : '__auto__'
+
+      const groups = (() => {
+        const grouped = new Map()
+        for (const entry of routes) {
+          const label = entry.providerName || entry.provider
+          const bucket = grouped.get(label)
+          if (bucket === undefined) grouped.set(label, [entry])
+          else bucket.push(entry)
+        }
+        return [...grouped.entries()]
+      })()
+
+      const select = h(
+        'select',
+        {
+          className: 'dai-select',
+          value: shownKey,
+          disabled: busy,
+          'aria-label': t('vision.title'),
+          onChange: (event) => {
+            if (event.target.value === '__auto__') commit(undefined)
+            else if (event.target.value === '__unlisted__') return
+            else commit(routeKeyOf(event.target.value))
+          },
+        },
+        [
+          h('option', { key: '__auto__', value: '__auto__' }, t('vision.auto')),
+          pinnedKey !== ''
+            ? h(
+                'option',
+                { key: '__unlisted__', value: '__unlisted__' },
+                t('vision.unlisted', { provider: pinnedProvider, model: pinnedModel }),
+              )
+            : null,
+          ...groups.map(([label, entries]) =>
+            h(
+              'optgroup',
+              { key: label, label },
+              entries.map((entry) =>
+                h(
+                  'option',
+                  { key: keyOf(entry), value: keyOf(entry) },
+                  (entry.modelName === entry.model ? entry.model : entry.modelName + ' · ' + entry.model) +
+                    (current !== null && entry.provider === current.provider && entry.model === current.model && !configured
+                      ? ' ✓'
+                      : ''),
+                ),
+              ),
+            ),
+          ),
+        ],
+      )
+
+      const statusLine = (() => {
+        if (story === undefined) return h('div', { className: 'dai-note' }, t('vision.loading'))
+        if (story.ok !== true) return h('div', { className: 'dai-error' }, t('vision.error', { message: story.message || '' }))
+        if (!bridgeOn) return h('div', { className: 'dai-note' }, t('vision.off'))
+        if (!configured && current !== null) {
+          const label =
+            current.modelName === current.model ? current.model : (current.modelName || '') + ' · ' + current.model
+          return h('div', { className: 'dai-note' }, t('vision.autoPicked', { model: label }))
+        }
+        if (!configured && current === null) return h('div', { className: 'dai-note' }, t('vision.autoEmpty'))
+        if (configured && current === null) return h('div', { className: 'dai-note' }, t('vision.noRoute'))
+        return null
+      })()
+
+      const noticeNode =
+        notice === undefined
+          ? null
+          : h('div', { className: notice.kind === 'ok' ? 'dai-ok' : 'dai-error' }, notice.text)
+
+      return h('div', { className: 'dai-field' }, [
+        h('div', { key: 'head' }, [
+          h('div', { key: 'title', className: 'dai-title' }, t('vision.title')),
+          h('div', { key: 'desc', className: 'dai-desc' }, t('vision.description')),
+        ]),
+        h('div', { key: 'select', className: 'dai-control' }, select),
+        statusLine,
+        noticeNode,
+      ])
     }
 
     /** Human-readable text for a thrown value. */
@@ -1099,6 +1335,7 @@ window.__ModuleLoader__.load({
         h('div', { key: 'title', className: 'dai-title' }, t('section.title')),
         h('div', { key: 'desc', className: 'dai-desc' }, t('section.description')),
         h(ModelControl, { key: 'control', t, api: props.api, layout: 'section' }),
+        h(VisionControl, { key: 'vision', t, api: props.api }),
       ])
     }
 

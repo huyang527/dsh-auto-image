@@ -23,14 +23,14 @@ pnpm install
 
 # 2) 打包
 pnpm pack
-# → local-dsh-auto-image-1.5.0.tgz
+# → local-dsh-auto-image-1.6.0.tgz
 ```
 
 然后在 DSH 里调 `plugin_manager`：
 
 ```
 action: install_bundle
-target: <源码目录>\local-dsh-auto-image-1.5.0.tgz
+target: <源码目录>\local-dsh-auto-image-1.6.0.tgz
 ```
 
 装完 `node_modules/@local/dsh-auto-image/` 会被物化，条目进入 profile 的
@@ -242,6 +242,20 @@ DSH 里图片有两种来路，插件对两者的处理不一样：
 > `visionBridge: false`、或找不到任何能看图的路由，则不再伪装，宿主的诚实报错照常
 > 出现；「声明能看图但实际读不了」的模型仍可用 `bridgeModels` 点名强制转述。
 
+### 识图模型的选择与查看（1.6.0）
+
+设置页（自动生图 → 识图模型）现在会展示并允许改选桥接用的识图模型：
+
+- 插件在宿主 webServer 上注册只读路由 `GET /api/dsh-auto-image/vision`（回环围栏：socket
+  回环 + 回环 Host + 同源浏览器标记，带转发头一律拒绝），返回
+  `{ ok, current, configured, auto, visionBridge, routes }`。
+- `routes` 是用 **pristine resolver**（补丁前捕获的原版 `resolveModelInfo`）扫出的
+  真实识图路由目录 —— 与 `pickVision` 同一判据，所以下拉框和桥接实际派发永远不会
+  打架；`current` 是 `chooseVision` 对当前配置的实时回答。
+- 下拉默认「自动选择」；固定某个模型时同时写入 `visionProvider` + `visionModel`
+  （经共享 `configForms`，与生图模型选择器同一通道），桥接与入站放行立即跟随。
+- `visionBridge: false` 或没有任何识图路由时，界面如实显示，不再伪装。
+
 ## 输出
 
 工具返回：
@@ -308,6 +322,7 @@ DSH 里图片有两种来路，插件对两者的处理不一样：
 | 工具结果里的图可被模型读懂 | ✅ 1.4.1：请求时搬到相邻 user 消息；实测 3 provider × 3 model × 3 形状 = 9/9 正确，搬之前同形状 8/9 失败（对照组） |
 | 模型选择器里不出现插件自己的路由 | ✅ 1.4.9：看图不再注册 adapter 路由，改在 `llm/stream` 里做请求投影，所以 `modelCatalog()` 里没有「模型名 (看图)」孪生项；离线 `_bridge_test.mjs` 把 `llm.registerAdapter()` 换成抛异常，**45/45** 断言通过，证明全程零注册 |
 | 纯文本模型下粘图不再被入站拒绝 | ✅ 1.5.0：宿主入站闸门（`session/attachment-invalid`，横幅「当前模型不支持图片，请切换支持图片的模型」）调的是**公开** `llm.resolveModelInfo`，而 dsh-llm 内部派单走 `resolveModelInfoFor`，二者可分开。插件加载时把公开方法包一层：`visionBridge` 开且确有可用看图路由时给纯文本模型的 `inputModalities` 补 `image`，闸门放行；转述判定用加载前捕获的原方法，仍按真实能力转述。`visionBridge: false` 或无看图路由时不伪装，横幅照常 |
+| 设置页可见并可改选识图模型 | ✅ 1.6.0：宿主注册只读回环路由 `GET /api/dsh-auto-image/vision` 返回 `{current, configured, auto, visionBridge, routes}`；`routes` 用 pristine resolver 扫真实识图路由（与 `pickVision` 同判据），`current` 是 `chooseVision` 对当前配置的实时回答。设置页「识图模型」下拉默认自动、可固定任一全模态模型（写 `visionProvider`+`visionModel`）；`visionBridge: false` 或无路由时如实显示。离线 `_admission_test.mjs` **40/40** 通过（含路由围栏 4 项：非回环 Host / 转发头 / 跨站标记 / 无路由诚实回退） |
 
 两次端到端实跑：
 

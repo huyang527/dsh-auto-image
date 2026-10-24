@@ -110,7 +110,7 @@ function makeScope(llm, listeners, events) {
   }
 }
 
-function makeCtx(scope, sinks) {
+function makeCtx(scope, sinks, visionSinks) {
   return {
     inject(names, fn) {
       if (Array.isArray(names) && names.includes('llm')) fn(scope)
@@ -128,6 +128,12 @@ function makeCtx(scope, sinks) {
     },
     systemPrompt: { section(s) { sinks.sections.push(s) } },
     get() { return undefined },
+    webServer: {
+      register(route) {
+        visionSinks.routes.push(route)
+        return () => {}
+      },
+    },
   }
 }
 
@@ -156,10 +162,11 @@ async function setup(overrides = {}, providers = DEFAULT_PROVIDERS) {
   const listeners = []
   const events = []
   const sinks = { tools: [], sections: [] }
+  const visionSinks = { routes: [] }
   const scope = makeScope(llm, listeners, events)
-  const ctx = makeCtx(scope, sinks)
+  const ctx = makeCtx(scope, sinks, visionSinks)
   mod.apply(ctx, withConfig(overrides))
-  return { llm, listeners, events, sinks }
+  return { llm, listeners, events, sinks, visionSinks }
 }
 
 // Drive the captured llm/stream listener exactly like the host would:
@@ -331,6 +338,81 @@ section('plain text conversation untouched')
   await drive(listeners, request, llm)
   assert(llm.dispatched.length === 1, 'single dispatch')
   assert(JSON.stringify(llm.dispatched[0].messages) === snapshot, 'messages not rebuilt or mutated')
+}
+
+// --------------------------------------- 6. vision route (settings page API)
+
+section('vision route serves the bridge story')
+{
+  const { visionSinks } = await setup()
+  assert(visionSinks.routes.length === 1, 'exactly one webServer route registered')
+  const route = visionSinks.routes[0]
+  assert(route.kind === 'exact' && route.path === '/api/dsh-auto-image/vision', 'route is exact /api/dsh-auto-image/vision')
+
+  const serve = async (headers = {}, remoteAddress = '127.0.0.1') => {
+    const req = {
+      headers,
+      socket: { remoteAddress },
+    }
+    let status = -1
+    let body = ''
+    const res = {
+      writeHead(code) {
+        status = code
+      },
+      end(payload) {
+        body = payload
+      },
+    }
+    await route.handler(req, res)
+    return { status, body: JSON.parse(body) }
+  }
+
+  const good = await serve({ host: '127.0.0.1:19387' })
+  assert(good.status === 200 && good.body.ok === true, 'loopback same-origin request returns 200 ok')
+  assert(
+    good.body.routes.length === 1 &&
+      good.body.routes[0].provider === 'visionco' &&
+      good.body.routes[0].model === 'vision-1',
+    'routes list contains only the honestly vision-capable route',
+  )
+  assert(
+    good.body.current !== null && good.body.current.provider === 'visionco' && good.body.current.model === 'vision-1',
+    'current reports the auto-picked vision route',
+  )
+  assert(good.body.configured === false && good.body.auto === true, 'auto flag set when no explicit config')
+
+  const lan = await serve({ host: '192.168.7.11:19387' })
+  assert(lan.status === 403, 'non-loopback Host header refused')
+
+  const proxied = await serve({ host: '127.0.0.1:19387', 'x-forwarded-for': '1.2.3.4' })
+  assert(proxied.status === 403, 'forwarded request refused even from loopback socket')
+
+  const crossSite = await serve({ host: '127.0.0.1:19387', 'sec-fetch-site': 'cross-site' })
+  assert(crossSite.status === 403, 'cross-site browser marker refused')
+
+  // Fresh apply with NO vision providers: the route must answer honestly
+  // (null current, empty routes) instead of echoing the first block's llm.
+  {
+    const { visionSinks: bareSinks } = await setup({}, NO_VISION_PROVIDERS)
+    const bareRoute = bareSinks.routes[0]
+    let status = -1
+    let body = ''
+    const res = {
+      writeHead(code) {
+        status = code
+      },
+      end(payload) {
+        body = payload
+      },
+    }
+    await bareRoute.handler({ headers: { host: '127.0.0.1:19387' }, socket: { remoteAddress: '127.0.0.1' } }, res)
+    const parsed = JSON.parse(body)
+    assert(
+      status === 200 && parsed.ok === true && parsed.current === null && parsed.routes.length === 0,
+      'no vision providers -> null current and empty routes (fresh apply)',
+    )
+  }
 }
 
 console.log(`\n${passed} passed, ${failed} failed`)

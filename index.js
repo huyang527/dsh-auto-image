@@ -611,7 +611,7 @@ function carriesPicture(messages) {
  * stream back immediately. `next()` is delegated to from inside the generator
  * when nothing needs doing.
  */
-function installImageRelay(scope, live) {
+function installImageRelay(scope, live, face) {
   const llm = scope.get('llm')
   // The pristine resolver, captured before any patching: the relay and the
   // vision picker keep deciding with the REAL modalities of a route.
@@ -619,6 +619,13 @@ function installImageRelay(scope, live) {
     typeof llm?.resolveModelInfo === 'function'
       ? llm.resolveModelInfo.bind(llm)
       : undefined
+  // The settings page asks which model would read pictures; handing it the
+  // same llm + pristine resolver keeps the dropdown's answer identical to
+  // what the bridge itself would dispatch.
+  if (face !== undefined) {
+    face.llm = llm
+    face.resolve = resolve
+  }
 
   let visionCache = null
   let visionKey = ''
@@ -700,6 +707,7 @@ function installImageRelay(scope, live) {
 
   // Admit pictures for text-only routes BEFORE the host gate can refuse them.
   installAdmissionPatch(llm, live, resolve, chooseVision)
+  if (face !== undefined) face.chooseVision = chooseVision
 }
 /** `scope.on` with the event name bound, tolerating a scope without the service. */
 function onEvent(scope, name, handler) {
@@ -807,10 +815,150 @@ async function pickVision(llm, config, resolve) {
   return candidates[0]
 }
 
+/**
+ * Loopback trust fence, same semantics as the dsh-web-shared family helpers:
+ * socket loopback AND loopback Host header AND same-origin browser markers,
+ * with any forwarding header refusing the request outright.
+ */
+function isLoopbackRequestHost(req) {
+  const norm = String(req.socket?.remoteAddress ?? '').toLowerCase()
+  const v4 = norm.startsWith('::ffff:') ? norm.slice(7) : norm
+  const parts = v4.split('.')
+  const addrOk = norm === '::1' || (parts.length === 4 && parts[0] === '127' && parts.every((p) => /^\d{1,3}$/.test(p) && Number(p) <= 255))
+  if (!addrOk) return false
+  if (req.headers['cf-connecting-ip'] !== undefined || req.headers['x-forwarded-for'] !== undefined) return false
+  const host = req.headers.host
+  if (typeof host !== 'string') return false
+  let hostUrl
+  try {
+    hostUrl = new URL('http://' + host)
+  } catch {
+    return false
+  }
+  const hostname = hostUrl.hostname.toLowerCase()
+  const hostOk = hostname === 'localhost' || hostname === '::1' || hostname.split('.')[0] === '127'
+  if (!hostOk) return false
+  if (req.headers['sec-fetch-site'] === 'cross-site') return false
+  const origin = req.headers.origin
+  if (origin === undefined) return true
+  try {
+    return new URL(origin).host === hostUrl.host
+  } catch {
+    return false
+  }
+}
+
+/** Write one JSON response with the family's no-store headers. */
+function writeJson(res, status, body) {
+  const payload = JSON.stringify(body)
+  res.writeHead(status, {
+    'content-type': 'application/json; charset=utf-8',
+    'cache-control': 'no-store',
+    'referrer-policy': 'no-referrer',
+  })
+  res.end(payload)
+}
+
+/**
+ * Enumerate every route whose REAL modalities include 'image', using the
+ * pristine resolver — the same read `pickVision` performs, exposed so the
+ * Settings dropdown and the bridge can never disagree about what "vision
+ * model" means. Returns [] when the relay has not installed yet.
+ */
+async function listVisionRoutes(face) {
+  const llm = face.llm
+  const resolve = face.resolve
+  if (llm === undefined || typeof llm.listProviders !== 'function') return []
+  let providers
+  try {
+    providers = llm.listProviders()
+  } catch {
+    return []
+  }
+  const out = []
+  for (const provider of Array.isArray(providers) ? providers : []) {
+    if (typeof provider?.id !== 'string' || provider.id === '') continue
+    let models
+    try {
+      models = await llm.listModels(provider.id)
+    } catch {
+      continue
+    }
+    for (const model of Array.isArray(models) ? models : []) {
+      if (typeof model?.id !== 'string' || model.id === '') continue
+      let info
+      try {
+        info = await (typeof resolve === 'function'
+          ? resolve(provider.id, model.id)
+          : llm.resolveModelInfo(provider.id, model.id))
+      } catch {
+        continue
+      }
+      if (!Array.isArray(info?.inputModalities) || !info.inputModalities.includes('image')) continue
+      out.push({
+        provider: provider.id,
+        providerName: typeof provider.name === 'string' && provider.name !== '' ? provider.name : provider.id,
+        model: model.id,
+        modelName: typeof model.name === 'string' && model.name !== '' ? model.name : model.id,
+      })
+    }
+  }
+  return out
+}
+
+/**
+ * `GET /api/dsh-auto-image/vision` — the bridge's model story in one document:
+ *   `{ ok, current: {provider,model}|null, configured: bool, auto: bool,
+ *      visionBridge: bool, routes: [{provider,model,...}], picked: {...}|null }`
+ *
+ * `current` is the route `chooseVision` answers for the LIVE config right now
+ * (null when none), `routes` is the full honestly-vision-capable directory,
+ * and `configured`/`auto` say whether that answer came from the user's pick
+ * or the auto scan. Writes never happen here.
+ */
+function visionRoute(face, live) {
+  return {
+    kind: 'exact',
+    path: '/api/dsh-auto-image/vision',
+    handler: async (_req, res) => {
+      if (!isLoopbackRequestHost(_req)) {
+        writeJson(res, 403, { ok: false, error: 'forbidden: loopback-only' })
+        return
+      }
+      try {
+        const config = live()
+        const routes = await listVisionRoutes(face)
+        const configured =
+          String(config.visionProvider || '').trim() !== '' || String(config.visionModel || '').trim() !== ''
+        let current = null
+        if (config.visionBridge !== false) {
+          const picked = typeof face.chooseVision === 'function' ? await face.chooseVision(config) : undefined
+          if (picked !== undefined && picked !== null) current = picked
+        }
+        writeJson(res, 200, {
+          ok: true,
+          current,
+          configured,
+          auto: !configured,
+          visionBridge: config.visionBridge !== false,
+          routes,
+        })
+      } catch (error) {
+        writeJson(res, 500, { ok: false, error: error instanceof Error ? error.message : String(error) })
+      }
+    },
+  }
+}
+
 export function apply(ctx, rawConfig) {
   let served = null
   const initial = plainConfig(rawConfig) ?? {}
   const live = () => ({ ...initial, ...(served ?? {}) })
+  // The browser half's vision-model face: filled by `installImageRelay` once
+  // the llm service is mounted. Reads stay guarded so a page opened before
+  // the relay installed (or on a profile without llm) degrades to "unknown",
+  // never to a crash.
+  const visionFace = {}
 
   // DSH 0.1.7+ / 0.2.x re-merge volatile profile entries in place and announce
   // the changed paths; re-reading the config through the same schema keeps the
@@ -963,6 +1111,25 @@ export function apply(ctx, rawConfig) {
   // plugin's own `inject`: they are mounted on a sub-scope so a profile without
   // `llm` simply gets neither instead of a failed load.
   ctx.inject(['llm'], (scope) => {
-    installImageRelay(scope, live)
+    installImageRelay(scope, live, visionFace)
   })
+
+  // Same-origin read-only route the Settings page uses to show (and re-pick)
+  // the model that reads pictures for the bridge. Loopback fence copied from
+  // the dsh-usage family: socket loopback + loopback Host + same-origin
+  // browser markers, and proxied requests are never local.
+  if (typeof ctx?.webServer?.register === 'function') {
+    const disposers = [
+      visionRoute,
+    ].map((route) => ctx.webServer.register(route(visionFace, live)))
+    ctx.effect(() => () => {
+      for (const dispose of disposers) {
+        try {
+          dispose()
+        } catch {
+          /* already gone */
+        }
+      }
+    }, 'dsh-auto-image: vision route')
+  }
 }
