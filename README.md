@@ -23,18 +23,26 @@ pnpm install
 
 # 2) 打包
 pnpm pack
-# → local-dsh-auto-image-1.6.0.tgz
+# → local-dsh-auto-image-1.6.1.tgz
 ```
 
 然后在 DSH 里调 `plugin_manager`：
 
 ```
 action: install_bundle
-target: <源码目录>\local-dsh-auto-image-1.6.0.tgz
+target: <源码目录>\local-dsh-auto-image-1.6.1.tgz
 ```
 
 装完 `node_modules/@local/dsh-auto-image/` 会被物化，条目进入 profile 的
-`dependencies` 与 `dsh.profile.bundles`，宿主即时生效（无需重启）。
+`dependencies` 与 `dsh.profile.bundles`。
+
+> **宿主一半何时真正生效**：首次安装时 fiber 激活会当场执行 `apply`，即时生效。
+> 但**升级**一个已在运行的插件时，dshmarket 标记的「已热加载（bundle patch）」只说明
+> 条目就位 —— 宿主主进程里已经 import 过的模块**不会重新执行 `apply`**，宿主一半的
+> 新代码要等宿主重启才跑起来。判断方法：比对宿主主进程启动时间与已安装文件的 mtime
+> （宿主更早 = 仍在跑旧代码）。1.6.0 → 1.6.1 实测：宿主未重启时，新注册的
+> `/api/dsh-auto-image/vision` 一直 401（请求落到 `/api` 前缀网关），重启宿主后路由
+> 才出现。客户端一半（`client.js`）不受此影响：重装 tgz 后**刷新页面**即可。
 
 > 升级同一版本号时 pnpm 会认为「Already up to date」而不覆盖旧代码：改版本号，
 > 或先 `remove_bundle` 再装。
@@ -256,6 +264,21 @@ DSH 里图片有两种来路，插件对两者的处理不一样：
   （经共享 `configForms`，与生图模型选择器同一通道），桥接与入站放行立即跟随。
 - `visionBridge: false` 或没有任何识图路由时，界面如实显示，不再伪装。
 
+**1.6.1 修复 —— 路由注册不再有条件**：1.6.0 把注册包在
+`if (typeof ctx?.webServer?.register === 'function')` 里，结果 dshmarket 热重载路径
+给 `apply` 的 scope 上没有 `webServer` 服务，注册被静默跳过 —— 路由不存在，浏览器请求
+落到 `dsh-client-connection` 的 `/api` 前缀网关上，返回 401 `unauthorized`（不是 403，
+403 是围栏拒绝；401 说明路由压根没注册）。修复分两半：
+
+1. `webServer` 加进 `inject` 声明（`['tools', 'attachments', 'credentials',
+   'systemPrompt', 'webServer']`），fiber 在**根作用域**上等待服务齐了才跑 `apply`；
+2. 注册代码去掉 `if` 包裹，无条件执行 —— `inject` 已经保证服务在场，再包一层只会
+   把「服务缺失」从加载期硬错误降级成运行期静默缺失，正是 1.6.0 踩的坑。
+
+provider 拓扑变化（增删模型、改配置）经 `face.invalidate` 同时清掉
+`chooseVision` 的 memoize 缓存与 `SEES_IMAGES`，`llm/adapters-updated` 事件与
+路由每次读取都会触发，设置页因此永远看到新鲜目录。
+
 ## 输出
 
 工具返回：
@@ -323,6 +346,7 @@ DSH 里图片有两种来路，插件对两者的处理不一样：
 | 模型选择器里不出现插件自己的路由 | ✅ 1.4.9：看图不再注册 adapter 路由，改在 `llm/stream` 里做请求投影，所以 `modelCatalog()` 里没有「模型名 (看图)」孪生项；离线 `_bridge_test.mjs` 把 `llm.registerAdapter()` 换成抛异常，**45/45** 断言通过，证明全程零注册 |
 | 纯文本模型下粘图不再被入站拒绝 | ✅ 1.5.0：宿主入站闸门（`session/attachment-invalid`，横幅「当前模型不支持图片，请切换支持图片的模型」）调的是**公开** `llm.resolveModelInfo`，而 dsh-llm 内部派单走 `resolveModelInfoFor`，二者可分开。插件加载时把公开方法包一层：`visionBridge` 开且确有可用看图路由时给纯文本模型的 `inputModalities` 补 `image`，闸门放行；转述判定用加载前捕获的原方法，仍按真实能力转述。`visionBridge: false` 或无看图路由时不伪装，横幅照常 |
 | 设置页可见并可改选识图模型 | ✅ 1.6.0：宿主注册只读回环路由 `GET /api/dsh-auto-image/vision` 返回 `{current, configured, auto, visionBridge, routes}`；`routes` 用 pristine resolver 扫真实识图路由（与 `pickVision` 同判据），`current` 是 `chooseVision` 对当前配置的实时回答。设置页「识图模型」下拉默认自动、可固定任一全模态模型（写 `visionProvider`+`visionModel`）；`visionBridge: false` 或无路由时如实显示。离线 `_admission_test.mjs` **40/40** 通过（含路由围栏 4 项：非回环 Host / 转发头 / 跨站标记 / 无路由诚实回退） |
+| 升级后路由 401 → 重启宿主后 200 | ✅ 1.6.1：1.6.0 的条件注册在热重载 scope 下静默跳过 → 路由缺失 → `/api` 前缀网关答 401。1.6.1 把 `webServer` 加入 `inject` 并无条件注册；离线测试同步加 10 项路由断言（**40/40**）。注意：宿主主进程里已 import 的模块不会因重装 tgz 重新执行 `apply`，宿主一半的新代码需重启宿主 —— 判据 = 宿主主进程启动时间早于已装文件 mtime |
 
 两次端到端实跑：
 
