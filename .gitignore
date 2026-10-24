@@ -14,6 +14,11 @@
 !/locale/
 !/assets/
 
+# --- offline acceptance test (kept as the regression gate for 1.5.0+) ---
+!/_admission_test.mjs
+!/_resolver_hook.mjs
+!/_resolver_hook_reg.mjs
+
 # never commit credentials or local overrides, even if a parent gets re-included
 *.local
 .env
