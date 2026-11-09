@@ -23,9 +23,9 @@
  * @module dsh-auto-image
  */
 import { randomUUID } from 'node:crypto'
-import { mkdirSync, writeFileSync } from 'node:fs'
+import { mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import z from '@deepseek-ai/schemastery'
 
 /** Services this plugin needs before `apply` runs. */
@@ -210,6 +210,90 @@ function resolveOutputDir(configured) {
   const home = process.env.DSH_HOME || join(homedir(), '.dsh')
   const dir = configured.trim() || 'dsh-auto-image/images'
   return /^([A-Za-z]:[\\/]|[\\/])/.test(dir) ? dir : join(home, dir)
+}
+
+/**
+ * The persisted vision pick, on the same shelf as the durable image copies.
+ *
+ * It is deliberately NOT the profile config: writing `visionProvider` through
+ * the settings form needs a live form revision on the client and a writable
+ * volatile namespace on the host, and on the desktop profile those writes were
+ * refused while the UI reported nothing, so `configured` stayed false across
+ * every restart. One small JSON file has no such dependency, and a stat on it
+ * is cheaper than trusting a mirror that may never refresh.
+ */
+function createPickStore() {
+  const home = process.env.DSH_HOME || join(homedir(), '.dsh')
+  const path = join(home, 'dsh-auto-image', 'vision.json')
+  // `null` means "the file is not there". A NaN sentinel cannot do that job:
+  // `Object.is(NaN, NaN)` is true, so a cleared pick would keep answering the
+  // value that was just deleted.
+  const cache = { stamp: null, value: null }
+  const normalize = (value) => {
+    if (value === null || typeof value !== 'object' || Array.isArray(value)) return null
+    const provider = typeof value.provider === 'string' ? value.provider.trim() : ''
+    const model = typeof value.model === 'string' ? value.model.trim() : ''
+    return provider === '' || model === '' ? null : { provider, model }
+  }
+  return {
+    path,
+    read() {
+      let stamp = null
+      try {
+        stamp = statSync(path).mtimeMs
+      } catch {
+        stamp = null
+      }
+      if (stamp !== cache.stamp) {
+        let value = null
+        if (stamp !== null) {
+          try {
+            value = normalize(JSON.parse(readFileSync(path, 'utf8'))?.pick)
+          } catch {
+            value = null
+          }
+        }
+        cache.stamp = stamp
+        cache.value = value
+      }
+      return cache.value
+    },
+    write(pick) {
+      cache.stamp = null
+      if (pick === null) {
+        cache.value = null
+        try {
+          unlinkSync(path)
+        } catch {
+          /* already gone */
+        }
+        return
+      }
+      mkdirSync(dirname(path), { recursive: true })
+      const staged = path + '.' + process.pid + '.tmp'
+      writeFileSync(staged, JSON.stringify({ pick, savedAt: new Date().toISOString() }, null, 2) + '\n', 'utf8')
+      renameSync(staged, path)
+    },
+  }
+}
+
+/** Read one small JSON request body; `undefined` when it is not valid JSON. */
+async function readJsonBody(req, limit = 8192) {
+  const chunks = []
+  let size = 0
+  for await (const chunk of req) {
+    size += chunk.length
+    if (size > limit) return undefined
+    chunks.push(chunk)
+  }
+  const text = Buffer.concat(chunks).toString('utf8').trim()
+  if (text === '') return {}
+  try {
+    const parsed = JSON.parse(text)
+    return parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : undefined
+  } catch {
+    return undefined
+  }
 }
 
 /** Copy a resolved plugin config into plain data, unwrapping volatile refs. */
@@ -852,11 +936,19 @@ function isLoopbackRequestHost(req) {
   if (req.headers['sec-fetch-site'] === 'cross-site') return false
   const origin = req.headers.origin
   if (origin === undefined) return true
+  let originUrl
   try {
-    return new URL(origin).host === hostUrl.host
+    originUrl = new URL(origin)
   } catch {
     return false
   }
+  // The desktop shell serves this GUI under its own scheme (`dsh-app://app`),
+  // so a plain host comparison would refuse every write from the very page the
+  // Settings view renders in. A non-HTTP(S) origin cannot be produced by a
+  // foreign web page, and the socket plus Host header are already proven
+  // loopback above, so those origins pass.
+  if (originUrl.protocol !== 'http:' && originUrl.protocol !== 'https:') return true
+  return originUrl.host === hostUrl.host
 }
 
 /** Write one JSON response with the family's no-store headers. */
@@ -927,36 +1019,60 @@ async function listVisionRoutes(face) {
  * and `configured`/`auto` say whether that answer came from the user's pick
  * or the auto scan. Writes never happen here.
  */
-function visionRoute(face, live) {
+function visionRoute(face, live, pickStore) {
+  const story = async () => {
+    const config = live()
+    // A provider topology change must be reflected immediately, not on the
+    // next pick after the memoized cache goes stale.
+    if (typeof face.invalidate === 'function') face.invalidate()
+    const routes = await listVisionRoutes(face)
+    const configured =
+      String(config.visionProvider || '').trim() !== '' || String(config.visionModel || '').trim() !== ''
+    let current = null
+    if (config.visionBridge !== false) {
+      const picked = typeof face.chooseVision === 'function' ? await face.chooseVision(config) : undefined
+      if (picked !== undefined && picked !== null) current = picked
+    }
+    return {
+      ok: true,
+      current,
+      configured,
+      auto: !configured,
+      visionBridge: config.visionBridge !== false,
+      routes,
+      picked: pickStore.read(),
+    }
+  }
   return {
     kind: 'exact',
     path: '/api/dsh-auto-image/vision',
-    handler: async (_req, res) => {
-      if (!isLoopbackRequestHost(_req)) {
+    handler: async (req, res) => {
+      if (!isLoopbackRequestHost(req)) {
         writeJson(res, 403, { ok: false, error: 'forbidden: loopback-only' })
         return
       }
       try {
-        const config = live()
-        // A provider topology change must be reflected immediately, not on
-        // the next pick after the memoized cache goes stale.
-        if (typeof face.invalidate === 'function') face.invalidate()
-        const routes = await listVisionRoutes(face)
-        const configured =
-          String(config.visionProvider || '').trim() !== '' || String(config.visionModel || '').trim() !== ''
-        let current = null
-        if (config.visionBridge !== false) {
-          const picked = typeof face.chooseVision === 'function' ? await face.chooseVision(config) : undefined
-          if (picked !== undefined && picked !== null) current = picked
+        if (req.method === 'POST') {
+          const body = await readJsonBody(req)
+          if (body === undefined) {
+            writeJson(res, 400, { ok: false, error: 'bad request: body must be a JSON object' })
+            return
+          }
+          const provider = typeof body.provider === 'string' ? body.provider.trim() : ''
+          const model = typeof body.model === 'string' ? body.model.trim() : ''
+          if ((provider === '') !== (model === '')) {
+            writeJson(res, 400, { ok: false, error: 'bad request: provider and model go together' })
+            return
+          }
+          pickStore.write(provider === '' ? null : { provider, model })
+          writeJson(res, 200, await story())
+          return
         }
-        writeJson(res, 200, {
-          ok: true,
-          current,
-          configured,
-          auto: !configured,
-          visionBridge: config.visionBridge !== false,
-          routes,
-        })
+        if (req.method !== 'GET') {
+          writeJson(res, 405, { ok: false, error: 'method not allowed' })
+          return
+        }
+        writeJson(res, 200, await story())
       } catch (error) {
         writeJson(res, 500, { ok: false, error: error instanceof Error ? error.message : String(error) })
       }
@@ -967,7 +1083,16 @@ function visionRoute(face, live) {
 export function apply(ctx, rawConfig) {
   let served = null
   const initial = plainConfig(rawConfig) ?? {}
-  const live = () => ({ ...initial, ...(served ?? {}) })
+  // Three layers, most explicit first: the pick this page stored through the
+  // plugin's own route, then whatever the settings service last announced, then
+  // the profile config. A pick is an explicit user choice, so it wins over a
+  // hand-edited patch value rather than the other way round.
+  const pickStore = createPickStore()
+  const live = () => {
+    const base = { ...initial, ...(served ?? {}) }
+    const picked = pickStore.read()
+    return picked === null ? base : { ...base, visionProvider: picked.provider, visionModel: picked.model }
+  }
   // The browser half's vision-model face: filled by `installImageRelay` once
   // the llm service is mounted. Reads stay guarded so a page opened before
   // the relay installed (or on a profile without llm) degrades to "unknown",
@@ -1137,7 +1262,7 @@ export function apply(ctx, rawConfig) {
   // hand apply a scope without the service, the route never registers, and
   // every read falls to dsh-client-connection's /api prefix gate (401).
   {
-    const disposers = [visionRoute].map((route) => ctx.webServer.register(route(visionFace, live)))
+    const disposers = [visionRoute].map((route) => ctx.webServer.register(route(visionFace, live, pickStore)))
     ctx.effect(() => () => {
       for (const dispose of disposers) {
         try {

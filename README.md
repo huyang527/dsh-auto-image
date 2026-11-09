@@ -23,14 +23,14 @@ pnpm install
 
 # 2) 打包
 pnpm pack
-# → local-dsh-auto-image-1.6.1.tgz
+# → local-dsh-auto-image-1.6.3.tgz
 ```
 
 然后在 DSH 里调 `plugin_manager`：
 
 ```
 action: install_bundle
-target: <源码目录>\local-dsh-auto-image-1.6.1.tgz
+target: <源码目录>\local-dsh-auto-image-1.6.2.tgz
 ```
 
 装完 `node_modules/@local/dsh-auto-image/` 会被物化，条目进入 profile 的
@@ -278,6 +278,56 @@ DSH 里图片有两种来路，插件对两者的处理不一样：
 provider 拓扑变化（增删模型、改配置）经 `face.invalidate` 同时清掉
 `chooseVision` 的 memoize 缓存与 `SEES_IMAGES`，`llm/adapters-updated` 事件与
 路由每次读取都会触发，设置页因此永远看到新鲜目录。
+
+**1.6.2 修复 —— 下拉不再「选完就卡住」**：症状是选中一个识图模型后下拉停在原地、
+列表为空、无法再切换。三个原因叠在一起：
+
+1. **目录只有一个来源，且它在会话门后面**。整个 `<select>` 的选项都来自
+   `GET /api/dsh-auto-image/vision`；设置面板刷新丢 token、或宿主重启后 token 过期时，
+   这个请求变成 401，`loadVisionStory` 折成 `{ ok: false }`，界面只剩一行
+   「识图路由读取失败」，下拉里一个可选项都没有 —— 看上去就是卡死。现在
+   `loadVisionRoutesInPage()` 在浏览器端用 `llm.listConfigurableProviders` +
+   `llm.discoverModels`（读 `inputModalities` 里的 `image`）自己枚举同样的目录，
+   两个调用都不走插件的 HTTP 面，所以门关着也能选。状态行改为
+   「已改用当前会话内的路由列表（N 个识图模型）」，不再报错。
+2. **写成功但显示不回退**。`commit()` 之前只 `setNotice`，选中值仍读 settings mirror；
+   mirror 未及时刷新时下拉继续渲染旧值。现在成功写入同时记一份本地 `draft`，
+   mirror 追上后自动丢弃，改由 mirror 说话。
+3. **选项可能有重复**。原目录与本页扫描会同时列出同一 `provider + model`，
+   现在按 key 去重，一个路由只出现一次。
+
+写路径本身没变（仍经共享 `configForms`，失败回退裸 `settings.mutate`），所以设置页
+401/403 时选择会被如实报为保存失败，而不是假装成功。
+
+**1.6.3 修复 —— 选择真正落盘（1.6.2 不够）**：1.6.2 之后下拉能列出模型了，但选完仍然
+不生效。实测证据：宿主每次重启后 `GET /api/dsh-auto-image/vision` 都回
+`configured: false`，而整个 `%USERPROFILE%\.dsh` 里**没有任何文件**出现过
+`visionProvider` —— 也就是说这个值从头到尾没写成功过，1.6.2 只修了"读"，没修"写"。
+
+写失败的原因在宿主侧：插件的 `form().mutate()`（`ConfigFormController`）在失败时
+**吞掉异常**并 `return false`，随后回退的裸 `remote.settings.mutate()` 又拿着同一个
+已经过期的 revision 再试一次，于是宿主回 `settings/conflict`（或 `settings/rejected`），
+而 UI 只会看到"保存失败"或者干脆什么都不显示。这条链上 server 端还叠着三层校验
+（`No configurable plugin entry` / `has no volatile fields` / `is not volatile` /
+`Configuration for "<id>" is overridden by a home patch`），任何一层都足以让写入静默死掉。
+
+1.6.3 不再依赖那条链：识图模型的选择由**插件自己**持久化。
+
+- 宿主侧新增 `POST /api/dsh-auto-image/vision`，body `{provider, model}`（`{}` 表示
+  清除选择、交回自动扫描），写到 `<DSH_HOME>/dsh-auto-image/vision.json`（和生成图片
+  同一个目录），原子替换 + 按 mtime 缓存，读它只花一次 `stat`。
+- `live()` 现在分三层，最显式的层优先：**本页存下的 pick** → settings 广播过的值 →
+  profile 里的 config。因此 `configured` / `auto` / `current` 立刻反映用户的选择，
+  重启后依然在。
+- `GET` 的返回里多了 `picked`，前端下拉优先用它决定"当前选中的是哪一项"，settings
+  mirror 只在路由还没答话时才说话 —— 于是"写不进去"再也不会表现成"下拉卡住"。
+- `commit()` 走 `saveVisionPick`（一次 POST，返回的新 story 直接 `setStory`，
+  保存与重绘一个来回完成）；只有 POST 被围栏拒绝时（例如从代理后面访问页面）才回退到
+  原来的 settings 写入，那些环境的处境不比以前更差。
+- 围栏仍要求 socket + Host 都是 loopback，但**非 http(s) 的 origin 放行**：桌面版把
+  设置页放在 `dsh-app://app` 下，纯粹比较 host 会把用户自己的写请求挡在门外。
+
+于是这个下拉终于闭环：选 → POST → 落盘 → `configured: true` → 下拉显示所选 → 重启仍在。
 
 ## 输出
 

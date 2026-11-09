@@ -122,6 +122,8 @@ window.__ModuleLoader__.load({
       'vision.unlisted': '当前值：{provider} / {model}（不在识图路由列表中）',
       'vision.loading': '正在读取识图路由…',
       'vision.error': '识图路由读取失败：{message}',
+      'vision.localRoutes': '已改用当前会话内的路由列表（{count} 个识图模型），可直接选择',
+      'vision.pinned': '当前：{provider} / {model}',
       'vision.saved': '识图模型已保存',
       'vision.saveFailed': '保存失败：{message}',
       'image.title': '生成的图片',
@@ -167,6 +169,8 @@ window.__ModuleLoader__.load({
       'vision.unlisted': 'Current value: {provider} / {model} (not in the vision route list)',
       'vision.loading': 'Reading the vision routes…',
       'vision.error': 'Failed to read vision routes: {message}',
+      'vision.localRoutes': 'Using the routes visible in this session ({count} vision models); pick one directly',
+      'vision.pinned': 'Current: {provider} / {model}',
       'vision.saved': 'Vision model saved',
       'vision.saveFailed': 'Save failed: {message}',
       'image.title': 'Generated image',
@@ -531,7 +535,17 @@ window.__ModuleLoader__.load({
         }
       }
 
-      return { read, subscribe, writeSelection, writeVisionSelection, loadModels, loadVisionStory, onCatalogChanged }
+      return {
+        read,
+        subscribe,
+        writeSelection,
+        writeVisionSelection,
+        saveVisionPick,
+        loadModels,
+        loadVisionStory,
+        loadVisionRoutesInPage,
+        onCatalogChanged,
+      }
     }
 
     /**
@@ -555,6 +569,113 @@ window.__ModuleLoader__.load({
           return { ok: false, message: 'route refused' }
         }
         return body
+      } catch (error) {
+        return { ok: false, message: messageOf(error) }
+      }
+    }
+
+    /**
+     * Every configured vision route, read in the BROWSER.
+     *
+     * The host route behind `loadVisionStory` answers the same question, but it
+     * sits behind the GUI's session gate: once the token is missing or stale the
+     * page gets a 401, `loadVisionStory` turns that into `{ ok:false }`, and the
+     * dropdown keeps saying 「识图路由读取失败」 with nothing selectable — the form
+     * looks frozen even though the settings mirror is perfectly writable. The
+     * browser can enumerate the same directory itself: `llm.listConfigurableProviders`
+     * names each route and the settings namespace it is configured in, and
+     * `llm.discoverModels` answers that namespace's models together with
+     * `inputModalities` - the very field the host route filters on. Neither call
+     * goes through this plugin's HTTP surface, so the control stays usable even
+     * while that surface refuses the page.
+     *
+     * @returns `{ routes: [{provider, providerName, model, modelName}] }`, or
+     *   `{ message }` when the remote surface is unavailable.
+     */
+    async function loadVisionRoutesInPage() {
+      const llm = remote('llm')
+      if (
+        llm === undefined ||
+        typeof llm.listConfigurableProviders !== 'function' ||
+        typeof llm.discoverModels !== 'function'
+      ) {
+        return { message: 'llm/unavailable' }
+      }
+      let entries
+      try {
+        const listed = await llm.listConfigurableProviders()
+        entries = listed && listed.ok && Array.isArray(listed.value) ? listed.value : []
+      } catch (error) {
+        return { message: messageOf(error) }
+      }
+      const routes = []
+      const seen = new Set()
+      for (const entry of entries) {
+        if (entry === null || typeof entry !== 'object' || typeof entry.provider !== 'string') continue
+        const provider = entry.provider
+        if (typeof entry.error === 'string' && entry.error !== '') continue
+        let models
+        try {
+          const found = await llm.discoverModels(entry.settingsNs, {})
+          models = found && found.ok && Array.isArray(found.value) ? found.value : []
+        } catch {
+          // One provider failing discovery must not hide the others.
+          continue
+        }
+        for (const model of models) {
+          if (model === null || typeof model !== 'object' || typeof model.id !== 'string' || model.id === '') continue
+          const modalities = model.inputModalities
+          // Absent means "unknown", not "no images": keep an undeclared model out
+          // of a list that promises image input rather than guessing for the user.
+          if (!Array.isArray(modalities) || !modalities.includes('image')) continue
+          const key = provider + '\u0000' + model.id
+          if (seen.has(key)) continue
+          seen.add(key)
+          routes.push({
+            provider,
+            providerName:
+              typeof entry.displayName === 'string' && entry.displayName !== '' ? entry.displayName : provider,
+            model: model.id,
+            modelName: typeof model.name === 'string' && model.name !== '' ? model.name : model.id,
+          })
+        }
+      }
+      return { routes }
+    }
+
+    /**
+     * Persist the vision pick through this plugin's OWN route.
+     *
+     * `POST api/dsh-auto-image/vision` with `{provider, model}`, or `{}` to
+     * clear the pick and hand the seat back to the automatic scan. The answer is
+     * the route's fresh story, so a single round trip both saves the pick and
+     * repaints the dropdown.
+     *
+     * This exists because the settings form is not a reliable write path for
+     * this namespace: `form().mutate()` swallows its failure and returns false,
+     * the raw `remote.settings.mutate()` fallback then runs with the same stale
+     * revision, and the only visible result was "选完就卡住". The plugin owns the
+     * file behind this route, so the pick always lands.
+     *
+     * @returns a promise of `{ ok:true, story }` or `{ ok:false, message }`.
+     */
+    async function saveVisionPick(entry) {
+      try {
+        const response = await fetch('api/dsh-auto-image/vision', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(entry === undefined ? {} : { provider: entry.provider, model: entry.model }),
+          signal: AbortSignal.timeout(20_000),
+        })
+        const body = await response.json().catch(() => undefined)
+        if (body === null || typeof body !== 'object' || body.ok !== true) {
+          const detail =
+            body !== null && typeof body === 'object' && typeof body.error === 'string'
+              ? body.error
+              : 'HTTP ' + response.status
+          return { ok: false, message: detail }
+        }
+        return { ok: true, story: body }
       } catch (error) {
         return { ok: false, message: messageOf(error) }
       }
@@ -586,8 +707,15 @@ window.__ModuleLoader__.load({
       const t = props.t
       const api = props.api
       const [story, setStory] = React.useState(undefined)
+      const [fallback, setFallback] = React.useState(undefined)
       const [busy, setBusy] = React.useState(false)
       const [notice, setNotice] = React.useState(undefined)
+      // A pick is committed here, from the browser. The mirror may lag behind it
+      // (the shared form folds the answer in asynchronously, and on an install
+      // whose token expired the write goes through the raw settings call instead),
+      // so a successful write is also remembered locally — otherwise the
+      // dropdown keeps rendering the OLD value and the control looks stuck.
+      const [draft, setDraft] = React.useState(undefined)
 
       // Re-read on mount and whenever the settings mirror changes (a pick
       // just written rewrites visionProvider/visionModel, and the story must
@@ -598,7 +726,17 @@ window.__ModuleLoader__.load({
           api
             .loadVisionStory()
             .then((next) => {
-              if (alive) setStory(next)
+              if (!alive) return
+              setStory(next)
+              // The host route is the honest answer; the in-page scan is the
+              // fallback for a session-gated GUI where that route answers 401.
+              if (next !== undefined && next.ok === true) {
+                setFallback(undefined)
+                return
+              }
+              return api.loadVisionRoutesInPage().then((found) => {
+                if (alive) setFallback(found)
+              })
             })
             .catch(() => {
               /* the initial undefined state renders the loading row */
@@ -615,25 +753,70 @@ window.__ModuleLoader__.load({
         }
       }, [api])
 
-      // The pinned value, from the live settings mirror.
+      // The pinned value: this control's own last successful write wins over the
+      // mirror until the mirror catches up with it, then the mirror decides again.
       const initial = api.read()
-      const pinnedProvider = initial.visionProvider === undefined ? '' : String(initial.visionProvider)
-      const pinnedModel = initial.visionModel === undefined ? '' : String(initial.visionModel)
+      // The route's `picked` is the durable answer — it is what the host will
+      // actually use. The settings mirror only decides when the route is silent
+      // (first paint) or names nothing, so a refused settings write can no
+      // longer leave the dropdown showing the old seat.
+      const storedPick =
+        story !== undefined && story.ok === true && story.picked !== null && typeof story.picked === 'object'
+          ? story.picked
+          : null
+      const pickProvider = storedPick !== null && typeof storedPick.provider === 'string' ? storedPick.provider : ''
+      const pickModel = storedPick !== null && typeof storedPick.model === 'string' ? storedPick.model : ''
+      const mirroredProvider = initial.visionProvider ? String(initial.visionProvider) : pickProvider
+      const mirroredModel = initial.visionModel ? String(initial.visionModel) : pickModel
+      const caughtUp =
+        draft !== undefined && draft.provider === mirroredProvider && draft.model === mirroredModel
+      if (caughtUp) {
+        // The mirror has folded this pick in, so the local copy has done its job.
+        // Dropping it keeps the control honest if the value is later changed from
+        // somewhere else (the row in General settings, a hand-edited patch file).
+        // Deferring it to the next tick avoids a set-state-during-render loop.
+        Promise.resolve().then(() => setDraft(undefined))
+      }
+      // `draft` is the pick committed before this render; `caughtUp` means the
+      // mirror already holds it, so it can be ignored. React re-renders after
+      // `setDraft` below, which means `draft` is never read as stale state.
+      const effective =
+        draft !== undefined && !caughtUp ? draft : { provider: mirroredProvider, model: mirroredModel }
+      const pinnedProvider = effective.provider
+      const pinnedModel = effective.model
 
       // The story may not have arrived yet; render states degrade gracefully.
-      const routes = story !== undefined && Array.isArray(story.routes) ? story.routes : []
-      const current = story !== undefined && story.current !== null && typeof story.current === 'object' ? story.current : null
-      const configured = story !== undefined && story.configured === true
-      const bridgeOn = story === undefined || story.visionBridge !== false
+      const storyOk = story !== undefined && story.ok === true
+      const storyRoutes = storyOk && Array.isArray(story.routes) ? story.routes : []
+      const localRoutes =
+        fallback !== undefined && Array.isArray(fallback.routes) ? fallback.routes : undefined
+      const routes = storyRoutes.length > 0 ? storyRoutes : (localRoutes ?? storyRoutes)
+      const current =
+        storyOk && story.current !== null && typeof story.current === 'object' ? story.current : null
+      const configured = storyOk && story.configured === true
+      const bridgeOn = storyOk ? story.visionBridge !== false : true
 
       const commit = (entry) => {
         setBusy(true)
         setNotice(undefined)
         api
-          .writeVisionSelection(entry)
+          .saveVisionPick(entry)
           .then((result) => {
-            if (result.ok) setNotice({ kind: 'ok', text: t('vision.saved') })
-            else setNotice({ kind: 'error', text: t('vision.saveFailed', { message: result.message }) })
+            if (result.ok) {
+              if (result.story !== null && typeof result.story === 'object') setStory(result.story)
+              setDraft(entry === undefined ? { provider: '', model: '' } : entry)
+              setNotice({ kind: 'ok', text: t('vision.saved') })
+              return undefined
+            }
+            // The plugin route is loopback-only; on a profile that reached the
+            // page through a proxy it refuses. Keep the settings form as a
+            // last resort so those installs are no worse off than before.
+            return api.writeVisionSelection(entry).then((legacy) => {
+              if (legacy.ok) {
+                setDraft(entry === undefined ? { provider: '', model: '' } : entry)
+                setNotice({ kind: 'ok', text: t('vision.saved') })
+              } else setNotice({ kind: 'error', text: t('vision.saveFailed', { message: result.message }) })
+            })
           })
           .catch((error) => setNotice({ kind: 'error', text: t('vision.saveFailed', { message: messageOf(error) }) }))
           .then(() => setBusy(false))
@@ -658,7 +841,14 @@ window.__ModuleLoader__.load({
 
       const groups = (() => {
         const grouped = new Map()
+        const seen = new Set()
         for (const entry of routes) {
+          // The honest list and the in-page scan can both contain the same
+          // route; one `<option>` per provider+model is what the value key
+          // assumes, so duplicates are dropped rather than shown twice.
+          const key = keyOf(entry)
+          if (seen.has(key)) continue
+          seen.add(key)
           const label = entry.providerName || entry.provider
           const bucket = grouped.get(label)
           if (bucket === undefined) grouped.set(label, [entry])
@@ -710,7 +900,23 @@ window.__ModuleLoader__.load({
 
       const statusLine = (() => {
         if (story === undefined) return h('div', { className: 'dai-note' }, t('vision.loading'))
-        if (story.ok !== true) return h('div', { className: 'dai-error' }, t('vision.error', { message: story.message || '' }))
+        if (story.ok !== true) {
+          // The host route failed (typically a 401 once the GUI's session token
+          // went stale). If the in-page scan found the same directory anyway the
+          // control is still fully usable, so say so instead of parking an error
+          // above an empty dropdown — that error is what looked like a freeze.
+          if (routes.length > 0) {
+            return h(
+              'div',
+              { className: 'dai-note' },
+              t('vision.localRoutes', { count: String(routes.length) }) +
+                (configured
+                  ? ' · ' + t('vision.pinned', { provider: pinnedProvider, model: pinnedModel })
+                  : ''),
+            )
+          }
+          return h('div', { className: 'dai-error' }, t('vision.error', { message: story.message || '' }))
+        }
         if (!bridgeOn) return h('div', { className: 'dai-note' }, t('vision.off'))
         if (!configured && current !== null) {
           const label =
