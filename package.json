@@ -1,6 +1,6 @@
 {
   "name": "@local/dsh-auto-image",
-  "version": "1.6.3",
+  "version": "1.6.4",
   "private": true,
   "type": "module",
   "description": "Generate images from the conversation and show them inline.",
@@ -39,6 +39,15 @@
         "@deepseek-ai/dsh-client-ui-plugin-manager",
         "@deepseek-ai/dsh-client-ui-tool"
       ]
+    },
+    "compatibility": {
+      "dsh": ">=0.2.2-rc.5 <0.3.0",
+      "profiles": [
+        "desktop"
+      ],
+      "dshReleases": {
+        "0.2.2-rc.5": "compatible"
+      }
     }
   }
 }

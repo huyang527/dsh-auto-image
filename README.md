@@ -23,14 +23,14 @@ pnpm install
 
 # 2) 打包
 pnpm pack
-# → local-dsh-auto-image-1.6.3.tgz
+# → local-dsh-auto-image-1.6.4.tgz
 ```
 
 然后在 DSH 里调 `plugin_manager`：
 
 ```
 action: install_bundle
-target: <源码目录>\local-dsh-auto-image-1.6.2.tgz
+target: <源码目录>\local-dsh-auto-image-1.6.4.tgz
 ```
 
 装完 `node_modules/@local/dsh-auto-image/` 会被物化，条目进入 profile 的
@@ -46,6 +46,34 @@ target: <源码目录>\local-dsh-auto-image-1.6.2.tgz
 
 > 升级同一版本号时 pnpm 会认为「Already up to date」而不覆盖旧代码：改版本号，
 > 或先 `remove_bundle` 再装。
+
+## 兼容性声明（`dsh.compatibility`）
+
+1.6.4 起根 manifest 按 DSH 约定声明宿主兼容范围，市场 / Store 索引与 `dsh plugin`
+的版本校验读的就是这一段，**不读 README 里的说法**：
+
+```json
+"dsh": {
+  "compatibility": {
+    "dsh": ">=0.2.2-rc.5 <0.3.0",
+    "profiles": ["desktop"],
+    "dshReleases": {
+      "0.2.2-rc.5": "compatible"
+    }
+  }
+}
+```
+
+| 字段 | 含义 |
+| --- | --- |
+| `dsh` | 宿主版本区间。下限钉在被验证过的那一版，不用 README 或相邻版本推断。 |
+| `profiles` | 只声明实际用过的 profile；本机 `web` profile 已删，故只写 `desktop`。 |
+| `dshReleases` | 逐发行状态，取 `compatible` / `unknown`。`unknown` = 没有证据，不等于"大概能用"。 |
+
+范围语义提醒：npm semver 对**预发布**版本的匹配要求区间里存在同一 `major.minor.patch`
+的比较器。所以 `>=0.2.2-rc.5 <0.3.0` 放行 `0.2.2-rc.5` 与 `0.2.2`、
+`0.2.3`、`0.2.9` 这类正式版，但**不会**自动放行 `0.2.3-rc.1` 这种后续预发布。
+新宿主预发布实测通过后，要同时改 `dsh` 下限 / 加 `dshReleases` 条目，不能靠"范围内"推断。
 
 ## 配置
 
@@ -397,6 +425,8 @@ provider 拓扑变化（增删模型、改配置）经 `face.invalidate` 同时�
 | 纯文本模型下粘图不再被入站拒绝 | ✅ 1.5.0：宿主入站闸门（`session/attachment-invalid`，横幅「当前模型不支持图片，请切换支持图片的模型」）调的是**公开** `llm.resolveModelInfo`，而 dsh-llm 内部派单走 `resolveModelInfoFor`，二者可分开。插件加载时把公开方法包一层：`visionBridge` 开且确有可用看图路由时给纯文本模型的 `inputModalities` 补 `image`，闸门放行；转述判定用加载前捕获的原方法，仍按真实能力转述。`visionBridge: false` 或无看图路由时不伪装，横幅照常 |
 | 设置页可见并可改选识图模型 | ✅ 1.6.0：宿主注册只读回环路由 `GET /api/dsh-auto-image/vision` 返回 `{current, configured, auto, visionBridge, routes}`；`routes` 用 pristine resolver 扫真实识图路由（与 `pickVision` 同判据），`current` 是 `chooseVision` 对当前配置的实时回答。设置页「识图模型」下拉默认自动、可固定任一全模态模型（写 `visionProvider`+`visionModel`）；`visionBridge: false` 或无路由时如实显示。离线 `_admission_test.mjs` **40/40** 通过（含路由围栏 4 项：非回环 Host / 转发头 / 跨站标记 / 无路由诚实回退） |
 | 升级后路由 401 → 重启宿主后 200 | ✅ 1.6.1：1.6.0 的条件注册在热重载 scope 下静默跳过 → 路由缺失 → `/api` 前缀网关答 401。1.6.1 把 `webServer` 加入 `inject` 并无条件注册；离线测试同步加 10 项路由断言（**40/40**）。注意：宿主主进程里已 import 的模块不会因重装 tgz 重新执行 `apply`，宿主一半的新代码需重启宿主 —— 判据 = 宿主主进程启动时间早于已装文件 mtime |
+
+| 宿主 0.2.2-rc.5 上声明兼容 | ✅ 1.6.4：宿主 `release.version = 0.2.2-rc.5`（内嵌在 `resources/app.asar` 的 release manifest 里），desktop profile 装的是 1.6.3 且 `cordis.patch.yml` 中 `dsh-auto-image` 为 `disabled: false`；`GET /api/dsh-auto-image/vision` 返回 `200 {"ok":true,...}` 且 `routes` 非空 → 宿主一半在 rc.5 上实测可用。manifest 同时声明 `dsh.compatibility.dsh = ">=0.2.2-rc.5 <0.3.0"` 与 `dshReleases["0.2.2-rc.5"] = "compatible"`。只把实测过的那一版写成 `compatible`，rc.5 之前的 0.2.x 未逐一复测，因此不进声明范围、也不写 `compatible` |
 
 两次端到端实跑：
 
