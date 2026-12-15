@@ -26,7 +26,8 @@
  *     drawn in the transcript. Without it the shipped generic row flattens the
  *     result to JSON and the user reads a file path instead of seeing the image.
  *
- * Models come from `remote.session.modelCatalog()` — the composer's own source,
+ * Models come from the composer's catalog (`remote.models.catalog()` on newer
+ * hosts, `remote.session.modelCatalog()` on older ones),
  * i.e. exactly what this install has configured. A hand-typed value stays
  * possible and stays selectable, so nothing that used to work stops working.
  *
@@ -197,7 +198,7 @@ window.__ModuleLoader__.load({
      * declared — see the exported `inject` below.
      * @param ctx - the browser plugin context.
      */
-    function createApi(ctx) {
+    function createApi(ctx, modelsRemote) {
       const forms = () => {
         try {
           return ctx.configForms
@@ -451,10 +452,13 @@ window.__ModuleLoader__.load({
           })
         }
 
-        const sessions = remote('session')
-        if (sessions !== undefined && typeof sessions.modelCatalog === 'function') {
+        // The catalog moved out of the Session namespace in DSH 0.3.
+        // Keep the legacy method for 0.2 and discovery as the last fallback.
+        for (const [namespace, method] of [['models', 'catalog'], ['session', 'modelCatalog']]) {
           try {
-            const answer = await sessions.modelCatalog()
+            const service = namespace === 'models' ? modelsRemote() : remote(namespace)
+            if (typeof service?.[method] !== 'function') continue
+            const answer = await service[method]()
             if (answer && answer.ok && answer.value && Array.isArray(answer.value.groups)) {
               for (const group of answer.value.groups) {
                 const models = Array.isArray(group.models) ? group.models : []
@@ -462,8 +466,9 @@ window.__ModuleLoader__.load({
               }
             }
           } catch {
-            /* fall through to discovery */
+            /* try the next catalog or fall through to discovery */
           }
+          if (out.length > 0) break
         }
 
         const llm = remote('llm')
@@ -1554,7 +1559,14 @@ window.__ModuleLoader__.load({
     function apply(ctx) {
       ctx.effect(() => ctx.locale.register(NS, { zh, en }), 'dsh-auto-image: dictionaries')
       const t = ctx.locale.bind(NS)
-      const api = createApi(ctx)
+      let modelsScope
+      // Older hosts do not publish remote.models. Waiting in a child scope
+      // keeps it from becoming a hard dependency of all the client slots.
+      ctx.inject(['remote', 'remote.models'], (scope) => {
+        modelsScope = scope
+        scope.effect(() => () => { modelsScope = undefined })
+      })
+      const api = createApi(ctx, () => modelsScope?.remote?.models)
 
       ctx.slots.inject('tool.call.toolview', () =>
         ctx.slots.register({ name: 'tool.call.toolview', key: TOOL_NAME, locale: NS }, (ownerProps) =>

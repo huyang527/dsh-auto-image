@@ -1,6 +1,6 @@
 {
   "name": "@local/dsh-auto-image",
-  "version": "1.6.4",
+  "version": "1.6.5",
   "private": true,
   "type": "module",
   "description": "Generate images from the conversation and show them inline.",
@@ -23,7 +23,8 @@
     "@deepseek-ai/schemastery": "3.18.4"
   },
   "engines": {
-    "node": "^22.19.0 || >=24.0.0"
+    "node": "^22.19.0 || >=24.0.0",
+    "dsh": ">=0.2.2-rc.5 <0.3.0-0 || 0.3.0-rc.2"
   },
   "dsh": {
     "bundle": {
@@ -41,12 +42,13 @@
       ]
     },
     "compatibility": {
-      "dsh": ">=0.2.2-rc.5 <0.3.0",
+      "dsh": ">=0.2.2-rc.5 <0.3.0-0 || 0.3.0-rc.2",
       "profiles": [
         "desktop"
       ],
       "dshReleases": {
-        "0.2.2-rc.5": "compatible"
+        "0.2.2-rc.5": "compatible",
+        "0.3.0-rc.2": "unknown"
       }
     }
   }

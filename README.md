@@ -23,14 +23,14 @@ pnpm install
 
 # 2) 打包
 pnpm pack
-# → local-dsh-auto-image-1.6.4.tgz
+# → local-dsh-auto-image-1.6.5.tgz
 ```
 
 然后在 DSH 里调 `plugin_manager`：
 
 ```
 action: install_bundle
-target: <源码目录>\local-dsh-auto-image-1.6.4.tgz
+target: <源码目录>\local-dsh-auto-image-1.6.5.tgz
 ```
 
 装完 `node_modules/@local/dsh-auto-image/` 会被物化，条目进入 profile 的
@@ -49,16 +49,17 @@ target: <源码目录>\local-dsh-auto-image-1.6.4.tgz
 
 ## 兼容性声明（`dsh.compatibility`）
 
-1.6.4 起根 manifest 按 DSH 约定声明宿主兼容范围，市场 / Store 索引与 `dsh plugin`
-的版本校验读的就是这一段，**不读 README 里的说法**：
+宿主安装和启动按 `package.json` 的 `engines.dsh` 校验版本。`dsh.compatibility`
+保留同样的范围，并单独记录桌面版的逐版本验证状态。允许加载不代表已完成端到端验证。
 
 ```json
 "dsh": {
   "compatibility": {
-    "dsh": ">=0.2.2-rc.5 <0.3.0",
+    "dsh": ">=0.2.2-rc.5 <0.3.0-0 || 0.3.0-rc.2",
     "profiles": ["desktop"],
     "dshReleases": {
-      "0.2.2-rc.5": "compatible"
+      "0.2.2-rc.5": "compatible",
+      "0.3.0-rc.2": "unknown"
     }
   }
 }
@@ -67,13 +68,15 @@ target: <源码目录>\local-dsh-auto-image-1.6.4.tgz
 | 字段 | 含义 |
 | --- | --- |
 | `dsh` | 宿主版本区间。下限钉在被验证过的那一版，不用 README 或相邻版本推断。 |
-| `profiles` | 只声明实际用过的 profile；本机 `web` profile 已删，故只写 `desktop`。 |
-| `dshReleases` | 逐发行状态，取 `compatible` / `unknown`。`unknown` = 没有证据，不等于"大概能用"。 |
+| `profiles` | 当前只验证了 `desktop`，未验证独立的 `web` profile。 |
+| `dshReleases` | `compatible` 表示已确认兼容；`unknown` 表示验证尚未完成。 |
 
-范围语义提醒：npm semver 对**预发布**版本的匹配要求区间里存在同一 `major.minor.patch`
-的比较器。所以 `>=0.2.2-rc.5 <0.3.0` 放行 `0.2.2-rc.5` 与 `0.2.2`、
-`0.2.3`、`0.2.9` 这类正式版，但**不会**自动放行 `0.2.3-rc.1` 这种后续预发布。
-新宿主预发布实测通过后，要同时改 `dsh` 下限 / 加 `dshReleases` 条目，不能靠"范围内"推断。
+原有 0.2.x 范围不变。0.3.x 仅放行 `0.3.0-rc.2`，不自动包含其他候选版或正式版。
+
+**Windows Desktop `0.3.0-rc.2`（2026-12-15）**：已装的 `1.6.3` 能加载，已确认图卡插槽注册，
+`generate_image` 能调用，但当前未配置 `baseURL`，没有完成真实生图和内联显示验证；未认证的识图路由探测返回 `401`。
+`1.6.5` 将设置页迁移到 `remote.models.catalog()` 并保留旧目录回退。
+`node _admission_test.mjs` 的 47 项离线断言通过，覆盖新旧目录、贴图准入、识图桥接、模拟生图与附件输出。
 
 ## 配置
 

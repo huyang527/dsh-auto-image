@@ -1,6 +1,6 @@
 // Offline acceptance tests for dsh-auto-image 1.5.0 admission patch + image relay.
 //
-// Run:  node --import ./_resolver_hook_reg.mjs _admission_test.mjs
+// Run:  node _admission_test.mjs
 //
 // Assertion groups:
 //   1. module shape (apply/Config/inject surface, no adapter surface)
@@ -14,9 +14,17 @@
 // Every scenario applies the plugin to a FRESH llm+scope+ctx pair, because
 // live() snapshots rawConfig at apply time and chooseVision memoizes per apply.
 
-import { readFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { dirname, join } from 'node:path'
+import { tmpdir } from 'node:os'
+import { runInNewContext } from 'node:vm'
+
+// The saved vision selection takes precedence over the fixture's config.
+// Never let a developer's desktop selection influence these tests.
+const testHome = mkdtempSync(join(tmpdir(), 'dsh-auto-image-test-'))
+process.env.DSH_HOME = testHome
+process.on('exit', () => rmSync(testHome, { recursive: true, force: true }))
 
 const here = dirname(fileURLToPath(import.meta.url))
 const mod = await import('file:///' + join(here, 'index.js').replace(/\\/g, '/'))
@@ -96,8 +104,8 @@ function makeScope(llm, listeners, events) {
           },
         }
       },
-      async saveImage() {
-        return 'att://x'
+      async saveImage({ data, mediaType, name }) {
+        return { attachmentId: 'generated-test', bytes: data.byteLength, mediaType, name, width: 1, height: 1 }
       },
     },
     get(name) {
@@ -127,7 +135,7 @@ function makeCtx(scope, sinks, visionSinks) {
       async resolve() { return { value: 'k' } },
     },
     systemPrompt: { section(s) { sinks.sections.push(s) } },
-    get() { return undefined },
+    get(name) { return name === 'attachments' ? scope.attachments : undefined },
     webServer: {
       register(route) {
         visionSinks.routes.push(route)
@@ -145,7 +153,7 @@ const baseConfig = {
   size: '1024x1024',
   quality: 'medium',
   extraParams: {},
-  outputDir: '.dsh/dsh-auto-image/images',
+  outputDir: join(testHome, 'images'),
   autoInvoke: true,
   timeoutMs: 120000,
   visionBridge: true,
@@ -351,6 +359,7 @@ section('vision route serves the bridge story')
 
   const serve = async (headers = {}, remoteAddress = '127.0.0.1') => {
     const req = {
+      method: 'GET',
       headers,
       socket: { remoteAddress },
     }
@@ -406,13 +415,65 @@ section('vision route serves the bridge story')
         body = payload
       },
     }
-    await bareRoute.handler({ headers: { host: '127.0.0.1:19387' }, socket: { remoteAddress: '127.0.0.1' } }, res)
+    await bareRoute.handler({ method: 'GET', headers: { host: '127.0.0.1:19387' }, socket: { remoteAddress: '127.0.0.1' } }, res)
     const parsed = JSON.parse(body)
     assert(
       status === 200 && parsed.ok === true && parsed.current === null && parsed.routes.length === 0,
       'no vision providers -> null current and empty routes (fresh apply)',
     )
   }
+}
+
+section('generate_image returns an inline attachment and saves a copy')
+{
+  const { sinks } = await setup()
+  const tool = sinks.tools.find(({ name }) => name === 'generate_image')
+  const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aZf8AAAAASUVORK5CYII='
+  const data = Buffer.from(png, 'base64')
+  const originalFetch = globalThis.fetch
+  globalThis.fetch = async (url, init) => {
+    assert(url === 'https://example.invalid/v1/images/generations' && init.method === 'POST', 'calls the configured generation endpoint')
+    assert(JSON.parse(init.body).prompt === 'test image', 'sends the prompt to the endpoint')
+    return Response.json({ data: [{ b64_json: png }] })
+  }
+  try {
+    const result = await tool.execute({ prompt: 'test image' }, {})
+    const blocks = tool.output.render({}, result)
+    assert(readFileSync(result.path).equals(data), 'saves the returned image bytes')
+    assert(blocks.some((block) => block.type === 'image' && block.attachment === result.image), 'renders an image attachment block')
+  } finally {
+    globalThis.fetch = originalFetch
+  }
+}
+
+section('client model catalog supports both DSH namespaces')
+{
+  let plugin
+  runInNewContext(readFileSync(join(here, 'client.js'), 'utf8'), {
+    window: { __ModuleLoader__: { load({ factory }) {
+      plugin = factory(() => ({ createElement: (_component, props) => props }))
+    } } },
+  })
+  const catalog = (id) => ({ ok: true, value: { groups: [{ id: 'provider', models: [{ id }] }] } })
+  const models = async (modern, legacy) => {
+    let page
+    const ctx = {
+      effect(fn) { fn() },
+      inject(_deps, fn) { if (modern) fn({ remote: { models: modern }, effect() {} }) },
+      locale: { register() {}, bind() { return (key) => key } },
+      remote: { session: legacy },
+      slots: {
+        inject(_name, fn) { fn() },
+        register({ name }, render) { if (name === 'settings.section') page = render({}) },
+      },
+    }
+    plugin.apply(ctx)
+    return page.api.loadModels()
+  }
+  const legacy = { async modelCatalog() { return catalog('legacy') } }
+  assert((await models({ async catalog() { return catalog('modern') } }, legacy))[0]?.id === 'modern', 'prefers remote.models.catalog on new hosts')
+  assert((await models(undefined, legacy))[0]?.id === 'legacy', 'uses legacy catalog on 0.2 hosts')
+  assert((await models({ async catalog() { return { ok: false } } }, legacy))[0]?.id === 'legacy', 'falls back when the new catalog fails')
 }
 
 console.log(`\n${passed} passed, ${failed} failed`)
